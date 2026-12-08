@@ -1,8 +1,7 @@
-# dados da empresa, capturas e binários ficam fora do git
+# dados da empresa, capturas e zips ficam fora do git (o .exe do robô vai junto)
 Relatorio/
 *.har
 *.zip
-*.exe
 http.txt
 __pycache__/
 *.pyc
