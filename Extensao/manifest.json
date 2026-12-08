@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "JMS - Robô de saída e chegada",
+  "version": "1.11",
+  "description": "Baixa o Relatório consolidado (dia anterior), lista check-out/check-in vazios e faz a batida manual de saída e chegada no JMS com confirmação.",
+  "permissions": [
+    "downloads",
+    "scripting",
+    "tabs",
+    "storage",
+    "unlimitedStorage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://*.jtjms-br.com/*",
+    "http://127.0.0.1:8765/*",
+    "http://127.0.0.1:8766/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Robô de saída e chegada",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,8 @@
+# dados da empresa, capturas e binários ficam fora do git
+Relatorio/
+*.har
+*.zip
+*.exe
+http.txt
+__pycache__/
+*.pyc

@@ -1,0 +1,1106 @@
+"""Robô de saída e chegada (JMS) - regras e chamadas à API.
+
+Mesmas regras da extensão do Chrome (Extensao/background.js). O token do JMS chega
+da extensão (Chrome logado) pelo servidor local em robo.py.
+"""
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from io import BytesIO
+
+import openpyxl
+from openpyxl.utils import get_column_letter
+
+# ----------------------------------------------------------------------------- pastas
+if getattr(sys, "frozen", False):   # .exe (PyInstaller): a pasta do robô é a pasta do próprio .exe
+    PASTA_ROBO = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    PASTA_ROBO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PASTA_RELATORIO = os.path.join(PASTA_ROBO, "Relatorio")
+PASTA_ESTADO = os.path.join(os.environ.get("LOCALAPPDATA", PASTA_ROBO), "RoboSaidaChegada")
+ARQ_ESTADO = os.path.join(PASTA_ESTADO, "estado.json")
+
+# ----------------------------------------------------------------------------- regras (iguais à extensão)
+GW = "https://gw.jtjms-br.com/transportation"
+FILTROS = {"Regional de saída do carro": "SPS", "Regional de chegada do carro": "SPS"}
+EXCLUIR = {
+    "Status da tarefa": ["Cancelado"],
+    "Tipo de transportador": ["Franqueado"],
+    "Nome completo do transportador": ["SPE - JET EXPRESS", "VOGAD TRANSPORTES", "ETC CLAUDIONOR DE OLIVEIRA"],
+}
+COL_SAIDA = "Horário de check-out do codutor"      # (sic, nome do JMS) vazio -> falta SAÍDA
+COL_CHEGADA = "Horário de check-in do motorista"   # vazio -> falta CHEGADA
+COL_PEDIDO_MAE = 'Número de " Pedido mãe"'
+COLS_PENDENCIA = ["Número da tarefa", "Nome da tarefa", "Status da tarefa", "Placa do veículo", "Nome completo do transportador",
+                  "Motorista", "Nome de estação de partida", "Nome de estação de chegada", "Tempo de partida planejada", "hora de lacre",
+                  COL_SAIDA, "Tempo real de chegada", COL_CHEGADA, "hora de deslacre"]
+ABA_PENDENCIAS = "Pendencias"
+MINUTOS = 20
+STATUS_LOTE = re.compile(r"^(Conclu|Programado|Em Tr)", re.I)   # Planejado fica fora
+HORA_LIMITE_HOJE = "10:00:00"
+MODOS = {"brdrive": {"nome": "Batida BRDrive"}}   # antigas abas Ontem + Hoje juntas (data e horário escolhidos)
+ORIGINAIS_A_PARTE = {"2026-11-17"}
+
+ROTA_RELATORIO = ("transportSynthesizeReport",
+                  "%E8%BF%90%E5%8A%9B%E5%B9%B3%E5%8F%B0%3E%E6%94%AF%E7%BA%BF%E8%BF%90%E8%BE%93%3E%E6%94%AF%E7%BA%BF%E6%95%B0%E6%8D%AE%E6%8A%A5%E8%A1%A8%3E%E6%94%AF%E7%BA%BF%E8%BF%90%E8%BE%93%E7%BB%BC%E5%90%88%E6%8A%A5%E8%A1%A8")
+ROTA_TAREFAS = ("branchTaskNew",
+                "%E8%BF%90%E5%8A%9B%E5%B9%B3%E5%8F%B0%3E%E6%94%AF%E7%BA%BF%E8%BF%90%E8%BE%93%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E7%AE%A1%E7%90%86%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E7%AE%A1%E7%90%86")
+TRACK = {"saida": 1, "chegada": 0}   # confirmado nos HARs (saída = 1ª parada, chegada = última)
+# cancelamento (HAR Cancelar.har): Gestão de tarefas > Cancelar tarefa
+ROTA_CANCELAR = ("branchTaskNewCancel",
+                 "%E8%BF%90%E5%8A%9B%E5%B9%B3%E5%8F%B0%3E%E6%94%AF%E7%BA%BF%E8%BF%90%E8%BE%93%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E7%AE%A1%E7%90%86%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E7%AE%A1%E7%90%86%3E%E4%BB%BB%E5%8A%A1%E4%BD%9C%E5%BA%9F")
+ESTADO_PLANEJADO, ESTADO_PROGRAMADO, ESTADO_CANCELADO = 0, 1, 5   # shipmentState no JMS
+ESTADO_EM_TRANSITO, ESTADO_CONCLUIDO = 3, 4   # conclusão forçada (HAR conclusao.har: 3 -> 4)
+
+
+class ErroJMS(Exception):
+    pass
+
+
+class SessaoExpirada(ErroJMS):
+    pass
+
+
+# ----------------------------------------------------------------------------- utilidades
+def normalizar(s):
+    return re.sub(r"\s+", " ", str(s if s is not None else "")).strip().upper()
+
+
+def vazio(v):
+    return v is None or str(v).strip() == ""
+
+
+def ler_data(v):
+    if isinstance(v, datetime):
+        return v
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?", str(v if v is not None else "").strip())
+    return datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]), int(m[6] or 0)) if m else None
+
+
+def fmt(d):
+    return d.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def tem_pedidos(v):
+    try:
+        return float(str(v if v is not None else "").replace(",", ".") or 0) > 0
+    except ValueError:
+        return False
+
+
+def em_transito(status):
+    return bool(re.match(r"^Em Tr", str(status or "").strip(), re.I))
+
+
+def chegada_planejada_passou(v):
+    d = ler_data(v)
+    return bool(d) and d < datetime.now()
+
+
+def status_curto(v):
+    return str(v or "").split("：")[0].strip()
+
+
+# ----------------------------------------------------------------------------- estado (histórico, originais)
+_trava_estado = threading.Lock()
+
+
+def carregar_estado():
+    try:
+        with open(ARQ_ESTADO, encoding="utf-8") as f:
+            e = json.load(f)
+    except (OSError, ValueError):
+        e = {}
+    e.setdefault("historico", [])
+    e.setdefault("originais", {})
+    e.setdefault("pendentes", {})
+    return e
+
+
+def salvar_estado(e):
+    with _trava_estado:
+        os.makedirs(PASTA_ESTADO, exist_ok=True)
+        tmp = ARQ_ESTADO + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(e, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, ARQ_ESTADO)
+
+
+# ----------------------------------------------------------------------------- API JMS
+class JMS:
+    def __init__(self, obter_token):
+        self.obter_token = obter_token   # função que devolve o token atual (vem da extensão)
+
+    def _headers(self, rota):
+        token = self.obter_token()
+        for _ in range(75):   # a extensão envia o token a cada 30 s: espera até 75 s antes de desistir
+            if token:
+                break
+            time.sleep(1)
+            token = self.obter_token()
+        if not token:
+            raise SessaoExpirada("Sem token do JMS: confira se o Chrome está logado no JMS e se a extensão do robô "
+                                 "está na versão 1.8 ou mais nova (chrome://extensions → recarregar).")
+        return {"Accept": "application/json, text/plain, */*", "Content-Type": "application/json;charset=utf-8",
+                "authToken": token, "lang": "PT", "langType": "PT", "timezone": "GMT-0300",
+                "routeName": rota[0], "routerNameList": rota[1]}
+
+    def sessao_ok(self):
+        """True = logado; False = deslogado/expirado; None = sem token ou sem resposta (não dá para saber)."""
+        if not self.obter_token():
+            return None
+        try:
+            return self.chamar("GET", "/authn/checkToken") is not False
+        except SessaoExpirada:
+            return False
+        except Exception:
+            return None
+
+    def chamar(self, metodo, caminho, params=None, corpo=None, rota=ROTA_RELATORIO):
+        url = GW + caminho + ("?" + urllib.parse.urlencode(params) if params else "")
+        dados = json.dumps(corpo).encode("utf-8") if corpo is not None else None
+        req = urllib.request.Request(url, data=dados, method=metodo, headers=self._headers(rota))
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                j = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise SessaoExpirada("Sessão do JMS expirou: faça login no JMS no Chrome.")
+            raise ErroJMS(f"HTTP {e.code} em {caminho}")
+        if j.get("code") != 1:
+            msg = j.get("msg") or "erro"
+            if re.search(r"token|login|登录|未登录|过期", str(msg), re.I):
+                raise SessaoExpirada(f"Sessão do JMS expirou ({msg}): faça login no JMS no Chrome.")
+            raise ErroJMS(f"{caminho}: {msg} (code {j.get('code')})")
+        return j.get("data")
+
+    # ---- relatório
+    def baixar_relatorio(self, ini, fim, log=print):
+        filtro = {"plannedDepartureStartTime": ini, "plannedDepartureEndTime": fim}
+        rel = self.chamar("GET", "/tmsBranchShipmentEvent/report", {"current": 1, "size": 20, **filtro, "source": 1})
+        total = (rel or {}).get("total") or 0
+        if not total:
+            return None, 0
+        log(f"{total} viagens no JMS - pedindo exportação...")
+        task_id = str(self.chamar("GET", "/tmsExportTransportReport/branchReportExport",
+                                  {"current": 1, "size": 20, **filtro, "source": 2, "count": total}))
+        hoje = datetime.now()
+        t_ini = (hoje - timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+        t_fim = hoje.strftime("%Y-%m-%d 23:59:59")
+        oss = None
+        for _ in range(48):
+            time.sleep(5)
+            lista = self.chamar("GET", "/tmsExportTransportReport/task",
+                                {"endTime": t_fim, "startTime": t_ini, "current": 1, "size": 20, "moduleType": ""})
+            t = next((r for r in (lista or {}).get("records", []) if str(r.get("id")) == task_id), None)
+            if t and t.get("exportState") == 1 and t.get("ossUrl"):
+                oss = t["ossUrl"]
+                break
+            if t and (t.get("exportState") or 0) > 1:
+                raise ErroJMS(f"Exportação falhou no JMS (estado {t.get('exportState')})")
+        if not oss:
+            raise ErroJMS("Tempo esgotado esperando a exportação ficar pronta")
+        link = self.chamar("POST", "/file/oss/getDownloadSignedUrl", None,
+                           {"data": oss, "taskName": "Relatório consolidado da linha secundária", "countryId": "1"})
+        with urllib.request.urlopen(link, timeout=120) as r:
+            return r.read(), total
+
+    # ---- cancelamento
+    def _buscar_tarefa(self, tarefa, dia, rota):
+        """Registro da tarefa na Gestão de tarefas (janela de 3 dias em volta da partida planejada)."""
+        d = datetime.strptime(dia, "%Y-%m-%d")
+        pag = self.chamar("POST", "/tmsnewBranchShipment/page", None, {
+            "current": 1, "size": 10, "startDepartureTime": (d - timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"),
+            "endDepartureTime": (d + timedelta(days=1)).strftime("%Y-%m-%d 23:59:59"), "shipmentState": 0,
+            "shipmentNos": [tarefa], "countryId": "1"}, rota)
+        return next((r for r in (pag or {}).get("records", []) if r.get("shipmentNo") == tarefa), None)
+
+    def listar_abertas(self, dia_ini, dia_fim, log=print):
+        """Gestão de tarefas: TODOS os IDs ainda Planejado / Programado com partida planejada no período
+        (não depende do relatório consolidado). Consulta dia a dia, página a página."""
+        achados = {}
+        d, fim = datetime.strptime(dia_ini, "%Y-%m-%d"), datetime.strptime(dia_fim, "%Y-%m-%d")
+        while d <= fim:
+            log(f"Gestão de tarefas: consultando {d:%d/%m/%Y}... ({len(achados)} em aberto até agora)")
+            for estado in (ESTADO_PLANEJADO, ESTADO_PROGRAMADO):
+                pagina = 1
+                while True:
+                    pag = self.chamar("POST", "/tmsnewBranchShipment/page", None, {
+                        "current": pagina, "size": 100, "startDepartureTime": d.strftime("%Y-%m-%d 00:00:00"),
+                        "endDepartureTime": d.strftime("%Y-%m-%d 23:59:59"), "shipmentState": estado,
+                        "countryId": "1"}, ROTA_CANCELAR) or {}
+                    regs = pag.get("records") or []
+                    for r in regs:
+                        if (r.get("shipmentState") in (ESTADO_PLANEJADO, ESTADO_PROGRAMADO) and r.get("shipmentNo")
+                                and r.get("startFinancialCenterDesc") == "SPS" and r.get("endFinancialCenterDesc") == "SPS"):
+                            achados[r["shipmentNo"]] = {
+                                "tarefa": r["shipmentNo"], "nome": r.get("shipmentSimpleName") or r.get("shipmentName") or "",
+                                "status": "Planejado" if r["shipmentState"] == ESTADO_PLANEJADO else "Programado",
+                                "placa": r.get("plateNumber") or "", "lacre": "Gestão de tarefas",
+                                "dia": str(r.get("plannedDepartureTime") or d.strftime("%Y-%m-%d"))[:10]}
+                    if len(regs) < 100 or pagina >= int(pag.get("pages") or 1):
+                        break
+                    pagina += 1
+                    time.sleep(0.3)
+            d += timedelta(days=1)
+        return list(achados.values())
+
+    def cancelar(self, tarefa, dia):
+        """Cancela a tarefa no JMS só se ainda estiver Planejado, ou Programado sem lacre em nenhuma parada.
+        Confere no JMS antes e depois. Devolve {"pulada": True, "motivo"} ou {"confirmado": bool, ...}."""
+        tarefa = str(tarefa or "").strip().upper()
+        v = self._buscar_tarefa(tarefa, dia, ROTA_CANCELAR)
+        if not v:
+            return {"pulada": True, "motivo": "não encontrada na Gestão de tarefas"}
+        st = v.get("shipmentState")
+        if st == ESTADO_CANCELADO:
+            return {"pulada": True, "motivo": "já estava cancelada"}
+        if st not in (ESTADO_PLANEJADO, ESTADO_PROGRAMADO):
+            return {"pulada": True, "motivo": f"status mudou no JMS (estado {st}) - não cancelada"}
+        if st == ESTADO_PROGRAMADO:
+            det = self.chamar("GET", "/tmsnewBranchShipment/detail", {"id": v["id"]}, None, ROTA_CANCELAR) or {}
+            lacres = [s.get("lockTime") for s in det.get("stopDetailVOList") or [] if s.get("lockTime")]
+            if lacres:
+                return {"pulada": True, "motivo": f"tem lacre no JMS ({lacres[0]}) - não cancelada"}
+        self.chamar("POST", "/tmsBranchShipmentOperate/shipmentZf", None,
+                    {"ids": [str(v["id"])], "reason": "", "reasonType": 5, "countryId": "1"}, ROTA_CANCELAR)
+        depois = self._buscar_tarefa(tarefa, dia, ROTA_CANCELAR) or {}
+        reg = {"quando": datetime.now().strftime("%d/%m/%Y %H:%M:%S"), "tarefa": tarefa,
+               "nome": v.get("shipmentSimpleName") or v.get("shipmentName"), "tipo": "cancelamento",
+               "estado_antes": st, "confirmado": depois.get("shipmentState") == ESTADO_CANCELADO}
+        e = carregar_estado()
+        e.setdefault("cancelados", []).insert(0, reg)
+        e["cancelados"] = e["cancelados"][:1000]
+        salvar_estado(e)
+        return reg
+
+    # ---- batida
+    def consultar_viagem(self, tarefa):
+        tarefa = str(tarefa or "").strip().upper()
+        if not tarefa:
+            raise ErroJMS("Informe o número da tarefa")
+        hoje = datetime.now()
+        pag = self.chamar("POST", "/tmsnewBranchShipment/page", None, {
+            "current": 1, "size": 10, "startDepartureTime": (hoje - timedelta(days=7)).strftime("%Y-%m-%d 00:00:00"),
+            "endDepartureTime": hoje.strftime("%Y-%m-%d 23:59:59"), "shipmentState": 0, "shipmentNos": [tarefa],
+            "countryId": "1"}, ROTA_TAREFAS)
+        v = next((r for r in (pag or {}).get("records", []) if r.get("shipmentNo") == tarefa), None)
+        if not v:
+            raise ErroJMS(f"Tarefa {tarefa} não encontrada no JMS")
+        det = self.chamar("GET", "/tmsBranchTrack/shipment/point", {"shipmentId": v["id"]}, None, ROTA_TAREFAS)
+        paradas = sorted(det.get("tmsShipmentStopVOList") or [], key=lambda s: s.get("sortNum") or 0)
+        if len(paradas) < 2:
+            raise ErroJMS(f"Tarefa {tarefa}: paradas não encontradas")
+        return {
+            "shipmentId": str(v["id"]), "tarefa": tarefa, "nome": v.get("shipmentSimpleName") or v.get("shipmentName"),
+            "placa": v.get("plateNumber"),
+            "paradas": [{"ordem": i + 1, "networkId": s.get("networkId"), "networkCode": s.get("networkCode"),
+                         "nome": s.get("networkName"),
+                         "saida": s.get("actualDepartureTime") or s.get("appDepartureTime"),
+                         "chegada": s.get("actualArrivalTime") or s.get("appArrivalTime"),
+                         "lacre": s.get("lockTime"), "deslacre": s.get("unlockTime"),
+                         "partida_planejada": s.get("plannedDepartureTime"), "chegada_planejada": s.get("plannedArrivalTime")}
+                        for i, s in enumerate(paradas)],
+        }
+
+    def bater(self, tarefa, tipo, hora, base, so_se_vazio=False, esperado=None):
+        """Grava a batida. base = estação (saída: partida; chegada: chegada). Confere no JMS depois.
+        esperado = batida atual que se espera no JMS (pontualidade): se mudou, pula sem gravar."""
+        if not re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", hora or ""):
+            raise ErroJMS("Horário inválido (use AAAA-MM-DD HH:MM:SS)")
+        if vazio(base):
+            raise ErroJMS("Base da batida não informada")
+        v = self.consultar_viagem(tarefa)
+        L = v["paradas"]
+        cand = [s for s in (L[:-1] if tipo == "saida" else L[1:]) if normalizar(s["nome"]) == normalizar(base)]
+        if not cand:
+            raise ErroJMS(f'Base divergente: "{base}" não é parada de {"saída" if tipo == "saida" else "chegada"} desta viagem '
+                          f'(paradas: {" → ".join(s["nome"] for s in L)}). Nada foi gravado.')
+        if len(cand) > 1:
+            raise ErroJMS(f'"{base}" aparece {len(cand)} vezes nas paradas - faça manualmente. Nada foi gravado.')
+        p = cand[0]
+        antes = p["saida"] if tipo == "saida" else p["chegada"]
+        if so_se_vazio and antes:
+            return {"pulada": True, "motivo": f"já batida no JMS ({antes})", "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
+        if esperado is not None and ler_data(antes) != ler_data(esperado):
+            return {"pulada": True, "motivo": f"batida mudou no JMS (relatório {esperado}, agora {antes or 'vazia'})",
+                    "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
+        self.chamar("POST", "/tmsBranchTrack/track/again", None, {
+            "shipmentId": v["shipmentId"], "trackType": TRACK[tipo], "networkId": p["networkId"], "signTime": hora,
+            "networkCode": p["networkCode"], "countryId": "1"}, ROTA_TAREFAS)
+        depois = self.consultar_viagem(tarefa)
+        pd = next((s for s in depois["paradas"] if s["ordem"] == p["ordem"] and s["networkId"] == p["networkId"]), {})
+        gravado = pd.get("saida") if tipo == "saida" else pd.get("chegada")
+        reg = {"quando": datetime.now().strftime("%d/%m/%Y %H:%M:%S"), "tarefa": v["tarefa"], "nome": v["nome"], "tipo": tipo,
+               "hora": hora, "estacao": p["nome"], "antes": antes, "gravado": gravado, "confirmado": gravado == hora}
+        e = carregar_estado()
+        e["historico"].insert(0, reg)
+        e["historico"] = e["historico"][:500]
+        salvar_estado(e)
+        return reg
+
+
+# ----------------------------------------------------------------------------- regra do horário (cascata)
+def horario_batida(tipo, marco, pedido_mae, referencia, liberada, so_ultimo, base, outro, concluido=False):
+    """SAÍDA: lacre -> partida planejada - 20 (Pedido mãe ou viagem liberada) -> tempo real de chegada - 20.
+    CHEGADA: deslacre -> chegada prevista - 20 (idem) -> check-out + 20. Usa a 1ª opção coerente.
+    concluido=True (viagem Concluído): último recurso = planejado - 20 mesmo sem Pedido mãe (nenhuma fica sem batida)."""
+    S = tipo == "saida"
+    M = timedelta(minutes=MINUTOS)
+    opcoes = []
+    if not so_ultimo:
+        opcoes.append((ler_data(marco), "hora do lacre" if S else "hora do deslacre", "sem lacre" if S else "sem deslacre"))
+        ref, pode = ler_data(referencia), tem_pedidos(pedido_mae) or liberada
+        opcoes.append((ref - M if pode and ref else None,
+                       f'{"partida planejada" if S else "chegada prevista"} - {MINUTOS} min' + (f" (Pedido mãe {pedido_mae})" if tem_pedidos(pedido_mae) else ""),
+                       f'sem {"partida planejada" if S else "chegada prevista"}' if pode else "sem Pedido mãe"))
+    b = ler_data(base)
+    opcoes.append(((b - M if S else b + M) if b else None,
+                   f"tempo real de chegada - {MINUTOS} min" if S else f"check-out + {MINUTOS} min",
+                   "sem Tempo real de chegada" if S else "sem check-out"))
+    if concluido and ler_data(referencia):
+        opcoes.append((ler_data(referencia) - M,
+                       f'{"partida planejada" if S else "chegada prevista"} - {MINUTOS} min (Concluído, último recurso)', ""))
+    o, agora, recusas = ler_data(outro), datetime.now(), []
+    for d, regra, falta in opcoes:
+        if not d:
+            recusas.append(falta)
+            continue
+        if o and S and d >= o:
+            recusas.append(f"{regra} daria {fmt(d)}, depois do check-in")
+            continue
+        if o and not S and d <= o:
+            recusas.append(f"{regra} daria {fmt(d)}, antes da saída")
+            continue
+        if d > agora:
+            recusas.append(f"{regra} daria {fmt(d)}, no futuro")
+            continue
+        return fmt(d), (f'{regra} ({"; ".join(recusas)})' if recusas else regra)
+    return "", "MANUAL: " + "; ".join(recusas)
+
+
+# ----------------------------------------------------------------------------- limpeza + pendências
+def limpar(conteudo, com_franqueado=False):
+    """Regra de limpeza (SPS->SPS, sem Cancelado/Franqueado/SPE/VOGAD/CLAUDIONOR, sem linhas vazias).
+    conteudo = bytes do xlsx do JMS, ou {"titulo": ..., "linhas": [cabeçalho, linha, ...]} (período juntado mês a mês).
+    com_franqueado=True mantém Franqueado e SPE JET / VOGAD / CLAUDIONOR (para BATER e CANCELAR); o original das multas fica sem eles.
+    Devolve (workbook_limpo, cab, col, dados, filtradas)."""
+    if isinstance(conteudo, dict):
+        titulo, linhas = conteudo["titulo"], conteudo["linhas"]
+    else:
+        wb = openpyxl.load_workbook(BytesIO(conteudo))   # carga completa (read_only lê errado este arquivo)
+        ws = wb.worksheets[0]
+        titulo, linhas = ws.title, [list(r) for r in ws.iter_rows(values_only=True)]
+    if not linhas:
+        raise ErroJMS("Planilha vazia")
+    cab = [str(c if c is not None else "").strip() for c in linhas[0]]
+
+    def col(nome):
+        if nome not in cab:
+            raise ErroJMS(f'Coluna "{nome}" não encontrada no arquivo - planilha NÃO foi salva')
+        return cab.index(nome)
+
+    manter = [(col(c), v) for c, v in FILTROS.items()]
+    remover = [(col(c), [normalizar(x) for x in vs]) for c, vs in EXCLUIR.items()
+               if not (com_franqueado and c in ("Tipo de transportador", "Nome completo do transportador"))]
+    dados = [r for r in linhas[1:] if any(not vazio(v) for v in r)]
+    filtradas = [r for r in dados
+                 if all(str(r[i] if r[i] is not None else "").strip() == v for i, v in manter)
+                 and not any(normalizar(r[i]).startswith(v) for i, vs in remover for v in vs)]
+    novo = openpyxl.Workbook()
+    wn = novo.active
+    wn.title = titulo
+    wn.append(linhas[0])
+    for r in filtradas:
+        wn.append(r)
+    for i, c in enumerate(cab, 1):
+        wn.column_dimensions[get_column_letter(i)].width = min(max(len(c), 12), 40)
+    wn.auto_filter.ref = wn.dimensions
+    return novo, cab, col, dados, filtradas
+
+
+def processar(conteudo, limite=None, inicio=None, com_franqueado=False):
+    """Aplica a regra de limpeza e calcula as pendências. Devolve (workbook_limpo, pendentes, info)."""
+    novo, cab, col, dados, filtradas = limpar(conteudo, com_franqueado)
+    i_saida, i_cheg = col(COL_SAIDA), col(COL_CHEGADA)
+    i_pend = [col(c) for c in COLS_PENDENCIA]
+    i_tarefa, i_nome, i_status = i_pend[0], i_pend[1], i_pend[2]
+    i_orig, i_dest, i_placa = col("Nome de estação de partida"), col("Nome de estação de chegada"), col("Placa do veículo")
+    i_part, i_lacre = col("Tempo de partida planejada"), col("hora de lacre")
+    i_prev, i_deslacre = col("Horário previsto de chegada"), col("hora de deslacre")   # a 1ª "previsto" é a planejada
+    i_ped, i_cheg_real = col(COL_PEDIDO_MAE), col("Tempo real de chegada")
+
+    # viagens com várias paradas (1 linha por trecho, mesmo Número da tarefa)
+    trechos = {}
+    for r in filtradas:
+        trechos.setdefault(str(r[i_tarefa] or ""), []).append(r)
+    multi = {}
+    for t, rs in trechos.items():
+        if len(rs) < 2:
+            continue
+        rs.sort(key=lambda r: str(r[i_part] or ""))
+        p1 = rs[0]
+        lib = not vazio(p1[i_lacre]) or tem_pedidos(p1[i_ped])
+        multi[t] = {"liberada": lib, "motivo": f'viagem com {len(rs) + 1} paradas; 1ª parada {p1[i_orig]} '
+                                                f'{"com lacre/Pedido mãe" if lib else "SEM lacre e SEM Pedido mãe"}'}
+    fora = set()
+    if limite:
+        for t, rs in trechos.items():
+            prim = sorted(str(r[i_part]) for r in rs if not vazio(r[i_part]))
+            if not prim or prim[0] > limite or (inicio and prim[0] < inicio):
+                fora.add(t)
+
+    # IDs para cancelar (fim do Bater todas, depois da conferência no JMS): TODO ID que ainda está Planejado ou
+    # Programado (com ou sem Pedido mãe, Franqueado também). JMS.cancelar confere de novo e só não cancela se tiver lacre.
+    cancelar, status_ids = [], {}
+    for t, rs in trechos.items():
+        if t in fora or not t:
+            continue
+        st = status_curto(rs[0][i_status])
+        status_ids[t] = st
+        sem_lacre = all(vazio(r[i_lacre]) for r in rs)
+        if re.match(r"^(Planejado|Programado)", st, re.I):
+            partidas = sorted(str(r[i_part])[:10] for r in rs if not vazio(r[i_part]))
+            cancelar.append({"tarefa": t, "nome": str(rs[0][i_nome] or ""), "status": st, "placa": rs[0][i_placa] or "",
+                             "lacre": "sem lacre" if sem_lacre else "com lacre", "dia": partidas[0] if partidas else ""})
+
+    pendentes, linhas_pend = [], []
+    for r in filtradas:
+        t = str(r[i_tarefa] or "")
+        if t in fora:
+            continue
+        saida, chegada = vazio(r[i_saida]), vazio(r[i_cheg])
+        if not saida and not chegada:
+            continue
+        m = multi.get(t)
+        so_ult, lib = bool(m and not m["liberada"]), bool(m and m["liberada"])
+        concl = status_curto(r[i_status]).startswith("Conclu")
+        hs = horario_batida("saida", r[i_lacre], r[i_ped], r[i_part], lib, so_ult, r[i_cheg_real], r[i_cheg],
+                            concl) if saida else None
+        hc = horario_batida("chegada", r[i_deslacre], r[i_ped], r[i_prev], lib, so_ult, r[i_saida],
+                            (hs[0] if saida else r[i_saida]), concl) if chegada else None
+        if hc and hc[0] and em_transito(r[i_status]) and not chegada_planejada_passou(r[i_prev]):
+            hc = ("", f"AGUARDANDO: Em Trânsito e a chegada planejada ({r[i_prev] or 'sem data'}) ainda não passou")
+        if m:
+            hs = (hs[0], hs[1] + f' [{m["motivo"]}]') if hs else None
+            hc = (hc[0], hc[1] + f' [{m["motivo"]}]') if hc else None
+        outras = [r[i] for i in i_pend]
+        base = {"tarefa": t, "nome": str(r[i_nome] or ""), "status": status_curto(r[i_status]), "placa": r[i_placa] or "",
+                "chegada_prevista": str(r[i_prev] or "")}
+        if saida:
+            linhas_pend.append(["Saída", r[i_orig] or "", hs[0] or "MANUAL", hs[1], *outras])
+            pendentes.append({**base, "tipo": "saida", "base": r[i_orig] or "", "hora": hs[0], "regra": hs[1]})
+        if chegada:
+            linhas_pend.append(["Chegada", r[i_dest] or "", hc[0] or "MANUAL", hc[1], *outras])
+            pendentes.append({**base, "tipo": "chegada", "base": r[i_dest] or "", "hora": hc[0], "regra": hc[1]})
+
+    wp = novo.create_sheet(ABA_PENDENCIAS)
+    cab_p = ["Batida pendente", "Base que faz a batida", "Horário a bater", "Regra do horário", *COLS_PENDENCIA]
+    wp.append(cab_p)
+    for r in linhas_pend:
+        wp.append(r)
+    for i, c in enumerate(cab_p, 1):
+        wp.column_dimensions[get_column_letter(i)].width = min(max(len(c), 12), 40)
+    wp.auto_filter.ref = wp.dimensions
+    return novo, pendentes, {"mantidas": len(filtradas), "lidas": len(dados), "ids_fora": len(fora), "cancelar": cancelar,
+                             "status_ids": status_ids}
+
+
+# ----------------------------------------------------------------------------- lote de IDs avulsos
+def separar_ids(texto):
+    """Aceita IDs colados do Excel: um por linha, ou separados por vírgula, ponto e vírgula, espaço ou tab."""
+    vistos, ids = set(), []
+    for t in re.split(r"[\s,;]+", str(texto or "").upper()):
+        t = t.strip()
+        if t and t not in vistos:
+            vistos.add(t)
+            ids.append(t)
+    return ids
+
+
+def sugestoes_viagem(v):
+    """Uma linha por batida possível (chegada em cada parada menos a 1ª, saída em cada parada menos a última).
+    Horário: 1º usa a pendência do relatório baixado (abas Ontem/Hoje), que tem Pedido mãe;
+    senão calcula com os dados do JMS (lacre/deslacre da parada; senão chegada real - 20 / check-out + 20)."""
+    e = carregar_estado()
+    do_relatorio = {}
+    for dados in e["pendentes"].values():
+        for p in (dados or {}).get("itens", []):
+            if p["tarefa"] == v["tarefa"] and p["hora"]:
+                do_relatorio[(p["tipo"], normalizar(p["base"]))] = p
+    L, linhas = v["paradas"], []
+    saida_calc = {}
+    for i, s in enumerate(L):
+        if i < len(L) - 1:   # saída nesta parada
+            prox = L[i + 1]
+            p = do_relatorio.get(("saida", normalizar(s["nome"])))
+            if s["saida"]:
+                hora, regra = "", "já batida"
+            elif p:
+                hora, regra = p["hora"], "relatório: " + p["regra"]
+            else:
+                hora, regra = horario_batida("saida", s["lacre"], None, s["partida_planejada"], False, False, prox["chegada"], prox["chegada"])
+                regra = "JMS: " + regra
+            saida_calc[i] = s["saida"] or hora
+            linhas.append({"tarefa": v["tarefa"], "ordem": s["ordem"], "tipo": "saida", "base": s["nome"],
+                           "atual": s["saida"] or "", "hora": hora, "regra": regra})
+    for i, s in enumerate(L):
+        if i > 0:            # chegada nesta parada
+            ant = L[i - 1]
+            p = do_relatorio.get(("chegada", normalizar(s["nome"])))
+            if s["chegada"]:
+                hora, regra = "", "já batida"
+            elif p:
+                hora, regra = p["hora"], "relatório: " + p["regra"]
+            else:
+                saida_ant = saida_calc.get(i - 1) or ant["saida"]
+                hora, regra = horario_batida("chegada", s["deslacre"], None, s["chegada_planejada"], False, False, saida_ant, saida_ant)
+                regra = "JMS: " + regra
+            linhas.append({"tarefa": v["tarefa"], "ordem": s["ordem"], "tipo": "chegada", "base": s["nome"],
+                           "atual": s["chegada"] or "", "hora": hora, "regra": regra})
+    linhas.sort(key=lambda r: (r["ordem"], 0 if r["tipo"] == "chegada" else 1))
+    return linhas
+
+
+# ----------------------------------------------------------------------------- operações completas
+def chave_original(dia, hora_fim):
+    """Dia passado = original do dia (como a antiga aba Ontem); dia de hoje = original parcial (como a antiga Hoje)."""
+    if dia < datetime.now().strftime("%Y-%m-%d"):
+        return dia
+    hh, mm = hora_fim[:2], hora_fim[3:5]
+    return f"{dia}_HOJE_ate_{hh}h" + ("" if mm == "00" else mm)
+
+
+def arquivo_brdrive(dia, dia_fim=None):
+    nome = dia if not dia_fim or dia_fim == dia else f"{dia}_a_{dia_fim}"
+    return os.path.join(PASTA_RELATORIO, f"Relatorio_BRDrive_{nome}.xlsx")
+
+
+def meses_do_periodo(dia, dia_fim):
+    """Quebra o período em blocos de no máximo 1 mês: [(ini, fim), ...] com 'AAAA-MM-DD'."""
+    d1, d2 = datetime.strptime(dia, "%Y-%m-%d").date(), datetime.strptime(dia_fim, "%Y-%m-%d").date()
+    blocos = []
+    while d1 <= d2:
+        prox = (d1.replace(day=1) + timedelta(days=32)).replace(day=1)   # 1º dia do mês seguinte
+        fim = min(d2, prox - timedelta(days=1))
+        blocos.append((d1.strftime("%Y-%m-%d"), fim.strftime("%Y-%m-%d")))
+        d1 = prox
+    return blocos
+
+
+def baixar_periodo(jms, dia, dia_fim, log=print, parar=None):
+    """Baixa o relatório mês a mês e junta tudo. Devolve bytes (1 bloco) ou {"titulo", "linhas"} (vários), ou None."""
+    blocos = meses_do_periodo(dia, dia_fim)
+    if len(blocos) == 1:
+        conteudo, _ = jms.baixar_relatorio(f"{dia} 00:00:00", f"{dia_fim} 23:59:59", log)
+        return conteudo
+    titulo, linhas = None, []
+    for n, (a, b) in enumerate(blocos, 1):
+        if parar is not None and parar.is_set():
+            raise ErroJMS("Download parado pelo usuário (nada foi salvo).")
+        log(f"Mês {n}/{len(blocos)}: partida planejada de {a} a {b}...")
+        conteudo, _ = jms.baixar_relatorio(f"{a} 00:00:00", f"{b} 23:59:59", log)
+        if not conteudo:
+            log(f"Mês {n}/{len(blocos)}: nenhuma viagem.")
+            continue
+        ws = openpyxl.load_workbook(BytesIO(conteudo)).worksheets[0]
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        if not rows:
+            continue
+        cab = [str(c if c is not None else "").strip() for c in rows[0]]
+        if titulo is None:
+            titulo, cab0 = ws.title, cab
+            linhas.append(rows[0])
+        elif cab != cab0:   # colunas em outra ordem: reordena pelo nome
+            idx = [cab.index(c) if c in cab else None for c in cab0]
+            rows = [rows[0]] + [[r[i] if i is not None else None for i in idx] for r in rows[1:]]
+        linhas.extend(rows[1:])
+        log(f"Mês {n}/{len(blocos)}: {len(rows) - 1} linhas.")
+    return {"titulo": titulo, "linhas": linhas} if titulo else None
+
+
+def arquivo_original(chave):
+    return os.path.join(PASTA_RELATORIO, f"Relatorio_ORIGINAL_{chave}.xlsx")
+
+
+def salvar_xlsx(wb, caminho):
+    tmp = caminho + ".tmp.xlsx"
+    wb.save(tmp)
+    try:
+        os.replace(tmp, caminho)
+    except PermissionError:
+        os.remove(tmp)
+        raise ErroJMS(f"Não consegui salvar {os.path.basename(caminho)}: feche a planilha no Excel e tente de novo.")
+
+
+def baixar(jms, dia, hora_ini="00:00", hora_fim="23:59", log=print, modo="brdrive", dia_fim=None, parar=None):
+    """dia/dia_fim = 'AAAA-MM-DD' (período de partida planejada; dia_fim vazio = só um dia); horas 'HH:MM'.
+    Baixa o período inteiro (mês a mês) e cria pendências só para os IDs cuja 1ª partida planejada está entre
+    dia hora_ini:00 e dia_fim hora_fim:59."""
+    dia_fim = dia_fim or dia
+    um_dia = dia_fim == dia
+    dia_todo = hora_ini == "00:00" and hora_fim == "23:59"
+    janela = f"{hora_ini} até {hora_fim}"
+    periodo = dia if um_dia else f"{dia} a {dia_fim}"
+    log(f"[{MODOS[modo]['nome']}] baixando relatório da partida planejada em {periodo} ({janela})...")
+    conteudo = baixar_periodo(jms, dia, dia_fim, log, parar)
+    if not conteudo:
+        log(f"Nenhuma viagem com partida planejada em {periodo}.")
+        e = carregar_estado()
+        e["pendentes"][modo] = {"dia": dia, "dia_fim": dia_fim, "janela": janela, "itens": [], "pont": [], "cancelar": [], "arquivo": "",
+                                "baixado": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
+        salvar_estado(e)
+        return e["pendentes"][modo]
+    limite, inicio = (None, None) if dia_todo else (f"{dia_fim} {hora_fim}:59", f"{dia} {hora_ini}:00")
+    log("Processando o relatório...")
+    wb, pendentes, info = processar(conteudo, limite, inicio, com_franqueado=True)   # Franqueado entra na batida
+    # pontualidade do mesmo relatório (batidas Concluído atrasadas), só dos IDs na mesma janela de horário
+    try:
+        _, pont, _ = processar_pontualidade(conteudo, com_franqueado=True)
+        if limite:
+            pont = [p for p in pont if p["partida_id"] and inicio <= p["partida_id"] <= limite]
+    except Exception as ex:
+        pont = []
+        log(f"ERRO ao calcular a pontualidade: {ex}")
+    os.makedirs(PASTA_RELATORIO, exist_ok=True)
+    arq_rel = arquivo_brdrive(dia, dia_fim)
+    log(f"Salvando {os.path.basename(arq_rel)}...")
+    salvar_xlsx(wb, arq_rel)
+    # 1ª extração do dia = original para as multas (nunca sobrescrito); só quando é um dia só
+    e = carregar_estado()
+    if um_dia:
+        chave = chave_original(dia, hora_fim)
+        arq = arquivo_original(chave)
+        if dia not in ORIGINAIS_A_PARTE and chave not in e["originais"] and not os.path.exists(arq):
+            wb_multas, _, _ = processar(conteudo, limite, inicio)   # planilha de multas SEM Franqueado
+            salvar_xlsx(wb_multas, arq)
+            e["originais"][chave] = {"arquivo": arq, "quando": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
+            log(f"Original para multas guardado: {os.path.basename(arq)}")
+    e["pendentes"][modo] = {"dia": dia, "dia_fim": dia_fim, "janela": janela, "itens": pendentes, "pont": pont,
+                            "cancelar": info["cancelar"], "status_ids": info["status_ids"],
+                            "hora_ini": hora_ini, "hora_fim": hora_fim,
+                            "arquivo": arq_rel, "baixado": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
+    salvar_estado(e)
+    com_hora = sum(1 for p in pendentes if p["hora"] and STATUS_LOTE.match(p["status"]))
+    log(f"{info['mantidas']} de {info['lidas']} linhas mantidas. Pendências: {len(pendentes)} "
+        f"({com_hora} com horário)" + (f"; {info['ids_fora']} IDs fora de {janela} ficaram de fora" if limite else "") + "."
+        + f" Pontualidade: {len(pont)} batidas Concluído com atraso.")
+    return e["pendentes"][modo]
+
+
+def fila_pont_modo(modo, tolerancia, maximo, tipo=None):
+    """Batidas atrasadas (pontualidade) do relatório da aba que entram no ajuste: atraso > tolerancia e <= maximo,
+    com novo horário, filtro de tipo e ainda não ajustadas."""
+    itens = (carregar_estado()["pendentes"].get(modo) or {}).get("pont", [])
+    feitas = ajustadas()
+    return [p for p in itens if p["novo"] and na_janela(p, tolerancia, maximo) and (not tipo or p["tipo"] == tipo)
+            and f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}|{p["novo"]}' not in feitas]
+
+
+TIPOS_FILTRO = {"Todas": None, "Só saída": "saida", "Só chegada": "chegada"}
+
+
+def fila_lote(modo, tipo=None):
+    """tipo = None (todas), "saida" ou "chegada" (filtro de tipo de batida)."""
+    e = carregar_estado()
+    itens = (e["pendentes"].get(modo) or {}).get("itens", [])
+    feitas = {f'{h["tarefa"]}|{h["tipo"]}|{h["estacao"]}' for h in e["historico"] if h.get("confirmado")}
+    fila = [p for p in itens if p["hora"] and STATUS_LOTE.match(p["status"]) and (not tipo or p["tipo"] == tipo)
+            and f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}' not in feitas
+            and not (p["tipo"] == "chegada" and em_transito(p["status"]) and not chegada_planejada_passou(p["chegada_prevista"]))]
+    fila.sort(key=lambda p: 0 if p["tipo"] == "saida" else 1)   # saídas antes das chegadas
+    return fila
+
+
+def bater_todas(jms, modo, parar, log=print, progresso=None, tipo=None):
+    fila = fila_lote(modo, tipo)
+    ok = puladas = erros = 0
+    log(f"Lote {MODOS[modo]['nome']}{' - só ' + ('saídas' if tipo == 'saida' else 'chegadas') if tipo else ''}: "
+        f"{len(fila)} batidas na fila.")
+    for n, p in enumerate(fila, 1):
+        if parar.is_set():
+            log("Parado pelo usuário.")
+            break
+        rotulo = f'{p["tarefa"]} {"Saída" if p["tipo"] == "saida" else "Chegada"} {p["base"]} {p["hora"]}'
+        try:
+            r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], so_se_vazio=True)
+            if r.get("pulada"):
+                puladas += 1
+                log(f"PULADA {rotulo}: {r['motivo']}")
+            elif r["confirmado"]:
+                ok += 1
+                log(f"✔ {rotulo}")
+            else:
+                erros += 1
+                log(f"NÃO CONFIRMADA {rotulo}: JMS mostra {r['gravado'] or 'vazio'}")
+        except SessaoExpirada as ex:
+            erros += 1
+            log(f"ERRO {rotulo}: {ex} - lote interrompido.")
+            break
+        except Exception as ex:   # segue para a próxima
+            erros += 1
+            log(f"ERRO {rotulo}: {ex}")
+        if progresso:
+            progresso(n, len(fila), ok, puladas, erros)
+        time.sleep(0.8)
+    log(f"Fim do lote: {ok} gravadas, {puladas} puladas, {erros} erros (de {len(fila)}).")
+    return ok, puladas, erros
+
+
+def cancelados_ok():
+    """IDs já cancelados e confirmados pelo robô."""
+    return {c["tarefa"] for c in carregar_estado().get("cancelados", []) if c.get("confirmado")}
+
+
+def fila_cancelar(modo):
+    """IDs do relatório da aba ainda Planejado / Programado e não cancelados pelo robô.
+    (O JMS é conferido antes de cada cancelamento.)"""
+    ja = cancelados_ok()
+    d = carregar_estado()["pendentes"].get(modo) or {}
+    lista = d.get("cancelar")
+    if lista is None:   # relatório baixado antes desta versão: monta pelos status das pendências
+        lista, vistos = [], set()
+        for p in d.get("itens", []):
+            if p["tarefa"] not in vistos and re.match(r"^(Planejado|Programado)", p.get("status") or "", re.I):
+                vistos.add(p["tarefa"])
+                lista.append({"tarefa": p["tarefa"], "nome": p.get("nome", ""), "status": p["status"],
+                              "placa": p.get("placa", ""), "lacre": "", "dia": d.get("dia", "")})
+    return [c for c in lista if c["tarefa"] not in ja]
+
+
+def rodada_automatica(jms, modo, dia, parar, log=print, pont_jan=None):
+    """Modo automático: dia inteiro (00:00-23:59) -> baixar, bater todas, pontualidade (se pont_jan) e conferência
+    final (bate o que faltar + cancela Planejado/Programado). Sem confirmação."""
+    log(f"AUTOMÁTICO: início da rodada (partida planejada em {dia}).")
+    baixar(jms, dia, "00:00", "23:59", log, modo, dia, parar)
+    if fila_lote(modo) and not parar.is_set():
+        bater_todas(jms, modo, parar, log)
+    if pont_jan and not parar.is_set():
+        fila = fila_pont_modo(modo, *pont_jan)
+        if fila:
+            ajustar_pontualidade(jms, fila, parar, log)
+    if not parar.is_set():
+        conferencia_final(jms, modo, parar, log, pont_jan)
+    log("AUTOMÁTICO: fim da rodada.")
+
+
+def conferencia_final(jms, modo, parar, log=print, pont_jan=None):
+    """Fim do Bater todas: baixa o relatório DE NOVO (estado real do JMS agora, mesmo período e horário), cancela todo
+    ID que continua Planejado / Programado e avisa no registro quem não ficou Concluído nem Cancelado."""
+    d = carregar_estado()["pendentes"].get(modo) or {}
+    if not d.get("dia"):
+        return
+    ini, fim = d.get("hora_ini"), d.get("hora_fim")
+    if not ini or not fim:
+        jan = re.findall(r"\d{2}:\d{2}", d.get("janela") or "")
+        ini, fim = (jan + ["00:00", "23:59"])[:2] if len(jan) == 2 else ("00:00", "23:59")
+    log("Conferência final: consultando 100% das viagens no JMS de novo...")
+    baixar(jms, d["dia"], ini, fim, log, modo, d.get("dia_fim") or d["dia"], parar)
+    # 1º bate o que apareceu no relatório novo (Em Trânsito fecha com a batida de chegada; nunca conclusão forçada)
+    ok = 0
+    if fila_lote(modo) and not parar.is_set():
+        log("Conferência final: batendo o que ainda falta no relatório novo...")
+        ok, _, _ = bater_todas(jms, modo, parar, log)
+    # pontualidade de novo no relatório novo (pega as batidas atrasadas gravadas neste lote)
+    if pont_jan and not parar.is_set():
+        fila_pt = fila_pont_modo(modo, *pont_jan)
+        if fila_pt:
+            log("Conferência final: ajustando a pontualidade do relatório novo...")
+            ok_pt, _, _ = ajustar_pontualidade(jms, fila_pt, parar, log)
+            ok += ok_pt
+    lista = fila_cancelar(modo)
+    # 100%: também a Gestão de tarefas do JMS (pega Planejado/Programado que o relatório consolidado não traz)
+    gestao = []
+    if not parar.is_set():
+        try:
+            log("Conferência final: consultando a Gestão de tarefas (Planejado e Programado) do período...")
+            ja_c = cancelados_ok() | {c["tarefa"] for c in lista}
+            gestao = [g for g in jms.listar_abertas(d["dia"], d.get("dia_fim") or d["dia"], log) if g["tarefa"] not in ja_c]
+            log(f"Gestão de tarefas: {len(gestao)} IDs Planejado/Programado a mais que o relatório não trouxe."
+                + (" " + "; ".join(g["tarefa"] for g in gestao) if gestao else ""))
+        except SessaoExpirada:
+            raise
+        except Exception as ex:
+            log(f"ERRO ao consultar a Gestão de tarefas: {ex}")
+    lista = lista + gestao
+    if lista and not parar.is_set():
+        cancelar_todas(jms, d["dia"], lista, parar, log)
+    if ok and not parar.is_set():   # houve batida agora: consulta de novo para o resumo refletir o JMS
+        log("Conferência final: consultando de novo para o resumo...")
+        baixar(jms, d["dia"], ini, fim, log, modo, d.get("dia_fim") or d["dia"], parar)
+    ja = cancelados_ok()
+    e = carregar_estado()
+    dd = e["pendentes"].get(modo) or {}
+    feitas = {f'{h["tarefa"]}|{h["tipo"]}|{h["estacao"]}' for h in e["historico"] if h.get("confirmado")}
+    manuais = sorted({p["tarefa"] for p in dd.get("itens", []) if not p["hora"] and p["tarefa"] not in ja
+                      and STATUS_LOTE.match(p["status"]) and f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}' not in feitas})
+    if manuais:
+        log(f"ATENÇÃO: {len(manuais)} IDs ainda com batida faltando sem regra de horário (bater manual): " + "; ".join(manuais))
+    if pont_jan:
+        resto = sorted({p["tarefa"] for p in fila_pont_modo(modo, *pont_jan)})
+        manual_pt = sorted({p["tarefa"] for p in dd.get("pont", []) if not p["novo"] and na_janela(p, *pont_jan)})
+        if resto or manual_pt:
+            log(f"ATENÇÃO: pontualidade - {len(resto)} IDs não ajustados e {len(manual_pt)} manuais: "
+                + "; ".join(resto + manual_pt) + " (veja as linhas PULADA/ERRO acima)")
+    st = dd.get("status_ids", {})
+    sobra = {t: s for t, s in st.items() if t not in ja and not re.match(r"^(Conclu|Cancel)", s, re.I)}
+    sobra.update({g["tarefa"]: g["status"] + " - Gestão de tarefas" for g in gestao if g["tarefa"] not in ja})
+    if sobra:
+        log(f"ATENÇÃO: {len(sobra)} IDs NÃO ficaram Concluído nem Cancelado: "
+            + "; ".join(f"{t} ({s})" for t, s in sorted(sobra.items())))
+    else:
+        log(f"Conferência final OK: todos os {len(st)} IDs do período estão Concluído ou Cancelado.")
+
+
+def cancelar_todas(jms, dia, lista, parar, log=print):
+    """Cancela no JMS os IDs Planejado / Programado sem lacre do relatório do dia (confere cada um antes)."""
+    ok = puladas = erros = 0
+    log(f"Cancelamento {dia}: {len(lista)} IDs ainda Planejado ou Programado.")
+    for p in lista:
+        if parar.is_set():
+            log("Parado pelo usuário.")
+            break
+        rotulo = f'{p["tarefa"]} {p["nome"]} ({p["status"]}, {p["lacre"]})'
+        try:
+            r = jms.cancelar(p["tarefa"], p["dia"] if re.match(r"^\d{4}-\d{2}-\d{2}$", p.get("dia") or "") else dia)
+            if r.get("pulada"):
+                puladas += 1
+                log(f"PULADA (cancelar) {rotulo}: {r['motivo']}")
+            elif r["confirmado"]:
+                ok += 1
+                log(f"✔ CANCELADA {rotulo}")
+            else:
+                erros += 1
+                log(f"NÃO CONFIRMADA (cancelar) {rotulo}: o JMS não mostra como Cancelado")
+        except SessaoExpirada as ex:
+            erros += 1
+            log(f"ERRO (cancelar) {rotulo}: {ex} - cancelamento interrompido.")
+            break
+        except Exception as ex:
+            erros += 1
+            log(f"ERRO (cancelar) {rotulo}: {ex}")
+        time.sleep(0.8)
+    log(f"Fim do cancelamento {dia}: {ok} canceladas, {puladas} puladas, {erros} erros (de {len(lista)}).")
+    return ok, puladas, erros
+
+
+# ----------------------------------------------------------------------------- pontualidade (ajuste de batidas atrasadas)
+TOLERANCIA_MIN = 15    # até 15 min depois do planejado = pontual (não mexe)
+ATRASO_MAX_MIN = 20    # passou da tolerância e até 20 min de atraso = ajusta para planejado - 20
+
+
+def processar_pontualidade(conteudo, com_franqueado=False):
+    """Viagens Concluído: uma linha por batida (saída e chegada) com planejado, batida atual, atraso e o novo
+    horário (planejado - 20 min). A janela de tolerância/atraso máximo é aplicada depois (na tela e no lote)."""
+    novo, cab, col, dados, filtradas = limpar(conteudo, com_franqueado)
+    i_tarefa, i_nome, i_status = col("Número da tarefa"), col("Nome da tarefa"), col("Status da tarefa")
+    i_placa, i_transp = col("Placa do veículo"), col("Nome completo do transportador")
+    i_orig, i_dest = col("Nome de estação de partida"), col("Nome de estação de chegada")
+    i_part, i_prev = col("Tempo de partida planejada"), col("Horário previsto de chegada")   # 1ª "previsto" = planejada
+    i_saida, i_cheg = col(COL_SAIDA), col(COL_CHEGADA)
+    M = timedelta(minutes=MINUTOS)
+    agora = datetime.now()
+    primeira = {}   # 1ª partida planejada de cada ID (viagem com várias paradas = 1 linha por trecho)
+    for r in filtradas:
+        d, t = ler_data(r[i_part]), str(r[i_tarefa] or "")
+        if d and (t not in primeira or d < primeira[t]):
+            primeira[t] = d
+    itens, concluidas = [], 0
+    for r in filtradas:
+        if not status_curto(r[i_status]).startswith("Conclu"):
+            continue
+        concluidas += 1
+        s_real, c_real = ler_data(r[i_saida]), ler_data(r[i_cheg])
+        s_plan, c_plan = ler_data(r[i_part]), ler_data(r[i_prev])
+        s_novo = s_plan - M if s_plan else None
+        c_novo = c_plan - M if c_plan else None
+        base = {"tarefa": str(r[i_tarefa] or ""), "nome": str(r[i_nome] or ""), "placa": r[i_placa] or "",
+                "transportador": r[i_transp] or "",
+                "partida_id": fmt(primeira[str(r[i_tarefa] or "")]) if str(r[i_tarefa] or "") in primeira else ""}
+        for tipo, real, plan, nv, est in (("saida", s_real, s_plan, s_novo, r[i_orig]), ("chegada", c_real, c_plan, c_novo, r[i_dest])):
+            if not real or not plan:
+                continue
+            atraso = round((real - plan).total_seconds() / 60, 1)
+            if atraso <= 0:
+                continue
+            obs = f'{"partida" if tipo == "saida" else "chegada"} planejada - {MINUTOS} min'
+            ruim = lambda d: (tipo == "saida" and c_real and d >= c_real) or (tipo == "chegada" and s_real and d <= s_real)
+            if nv > agora:
+                nv, obs = None, f"MANUAL: novo horário ficaria no futuro"
+            elif ruim(nv) and not ruim(plan) and plan <= agora:
+                nv, obs = plan, (f'{"partida" if tipo == "saida" else "chegada"} planejada (exata; planejado - {MINUTOS} '
+                                 f'ficaria {"depois da chegada" if tipo == "saida" else "antes da saída"})')
+            elif tipo == "saida" and c_real and nv >= c_real:
+                nv, obs = None, f"MANUAL: novo horário {fmt(s_novo)} ficaria depois da chegada ({fmt(c_real)})"
+            elif tipo == "chegada" and s_real and nv <= s_real:
+                nv, obs = None, f"MANUAL: novo horário {fmt(c_novo)} ficaria antes da saída ({fmt(s_real)})"
+            itens.append({**base, "tipo": tipo, "base": est or "", "planejado": fmt(plan), "real": fmt(real),
+                          "atraso": atraso, "novo": fmt(nv) if nv else "", "obs": obs})
+    itens.sort(key=lambda p: (p["tarefa"], 0 if p["tipo"] == "saida" else 1))
+    return novo, itens, {"mantidas": len(filtradas), "lidas": len(dados), "concluidas": concluidas}
+
+
+def na_janela(p, tolerancia=TOLERANCIA_MIN, maximo=ATRASO_MAX_MIN):
+    return tolerancia < p["atraso"] <= maximo
+
+
+def aba_atrasos(wb, itens, titulo="Atrasos"):
+    wa = wb.create_sheet(titulo)
+    cab = ["Número da tarefa", "Nome da tarefa", "Placa do veículo", "Nome completo do transportador", "Batida", "Base",
+           "Planejado", "Batida atual", "Atraso (min)", f"Novo horário (planejado - {MINUTOS})", "Observação"]
+    wa.append(cab)
+    for p in itens:
+        wa.append([p["tarefa"], p["nome"], p["placa"], p["transportador"], "Saída" if p["tipo"] == "saida" else "Chegada",
+                   p["base"], p["planejado"], p["real"], p["atraso"], p["novo"] or "MANUAL", p["obs"]])
+    for i, c in enumerate(cab, 1):
+        wa.column_dimensions[get_column_letter(i)].width = min(max(len(c), 12), 40)
+    wa.auto_filter.ref = wa.dimensions
+    return wa
+
+
+def pontualidade_viagem(v):
+    """Itens de pontualidade de UMA viagem consultada no JMS (lote de IDs): saída em cada parada menos a última
+    (vs partida planejada da parada), chegada em cada parada menos a 1ª (vs chegada planejada). Mesma regra do relatório."""
+    M = timedelta(minutes=MINUTOS)
+    agora = datetime.now()
+    L = v["paradas"]
+    base = {"tarefa": v["tarefa"], "nome": v.get("nome") or "", "placa": v.get("placa") or "", "transportador": "",
+            "partida_id": fmt(ler_data(L[0]["partida_planejada"])) if ler_data(L[0]["partida_planejada"]) else ""}
+    itens = []
+    for i, s in enumerate(L):
+        for tipo in ("saida", "chegada"):
+            if (tipo == "saida" and i == len(L) - 1) or (tipo == "chegada" and i == 0):
+                continue
+            real = ler_data(s["saida"] if tipo == "saida" else s["chegada"])
+            plan = ler_data(s["partida_planejada"] if tipo == "saida" else s["chegada_planejada"])
+            if not real or not plan:
+                continue
+            atraso = round((real - plan).total_seconds() / 60, 1)
+            if atraso <= 0:
+                continue
+            nv = plan - M
+            obs = f'{"partida" if tipo == "saida" else "chegada"} planejada - {MINUTOS} min'
+            lim_cheg = ler_data(L[i + 1]["chegada"]) if tipo == "saida" else None     # chegada na próxima parada
+            lim_saida = ler_data(L[i - 1]["saida"]) if tipo == "chegada" else None    # saída da parada anterior
+            if nv > agora:
+                nv, obs = None, "MANUAL: novo horário ficaria no futuro"
+            elif lim_cheg and nv >= lim_cheg:
+                nv, obs = None, f"MANUAL: novo horário {fmt(plan - M)} ficaria depois da chegada ({fmt(lim_cheg)})"
+            elif lim_saida and nv <= lim_saida:
+                nv, obs = None, f"MANUAL: novo horário {fmt(plan - M)} ficaria antes da saída ({fmt(lim_saida)})"
+            elif tipo == "saida" and i > 0 and ler_data(s["chegada"]) and nv <= ler_data(s["chegada"]):
+                nv, obs = None, f"MANUAL: novo horário {fmt(plan - M)} ficaria antes da chegada nesta parada ({fmt(ler_data(s['chegada']))})"
+            itens.append({**base, "tipo": tipo, "base": s["nome"] or "", "planejado": fmt(plan), "real": fmt(real),
+                          "atraso": atraso, "novo": fmt(nv) if nv else "", "obs": obs})
+    return itens
+
+
+def consultar_pontualidade_ids(jms, ids, parar=None, log=print, progresso=None):
+    """Lote de IDs colados: consulta cada um no JMS e monta a lista da pontualidade (substitui a busca por data).
+    Salva Relatorio/Pontualidade_lote_<data hora>.xlsx (aba Atrasos)."""
+    log(f"[Pontualidade] consultando {len(ids)} IDs no JMS...")
+    itens, erros = [], []
+    for n, t in enumerate(ids, 1):
+        if parar is not None and parar.is_set():
+            log("Consulta parada pelo usuário.")
+            break
+        try:
+            itens.extend(pontualidade_viagem(jms.consultar_viagem(t)))
+        except SessaoExpirada:
+            raise
+        except Exception as ex:
+            erros.append(t)
+            log(f"ERRO {t}: {ex}")
+        if progresso:
+            progresso(n, len(ids))
+    itens.sort(key=lambda p: (ids.index(p["tarefa"]) if p["tarefa"] in ids else 0, 0 if p["tipo"] == "saida" else 1))
+    agora = datetime.now()
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    aba_atrasos(wb, itens)
+    os.makedirs(PASTA_RELATORIO, exist_ok=True)
+    arq = os.path.join(PASTA_RELATORIO, f"Pontualidade_lote_{agora:%Y-%m-%d_%H%M%S}.xlsx")
+    salvar_xlsx(wb, arq)
+    e = carregar_estado()
+    e["pontualidade"] = {"dia": "", "lote": len(ids), "ids_erro": erros, "itens": itens, "arquivo": arq,
+                         "baixado": agora.strftime("%d/%m/%Y %H:%M:%S")}
+    salvar_estado(e)
+    log(f"Consulta concluída: {len(ids)} IDs, {len(itens)} batidas com atraso"
+        + (f", {len(erros)} IDs com erro" if erros else "") + f". Planilha: {os.path.basename(arq)}")
+    return e["pontualidade"]
+
+
+def baixar_pontualidade(jms, dia, log=print):
+    """dia = 'AAAA-MM-DD' (partida planejada). Salva Relatorio/Pontualidade_<dia>.xlsx (+ aba Atrasos)."""
+    log(f"[Pontualidade] baixando relatório da partida planejada em {dia}...")
+    conteudo, total = jms.baixar_relatorio(f"{dia} 00:00:00", f"{dia} 23:59:59", log)
+    e = carregar_estado()
+    if not conteudo:
+        log(f"Nenhuma viagem com partida planejada em {dia}.")
+        e["pontualidade"] = {"dia": dia, "itens": [], "baixado": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
+        salvar_estado(e)
+        return e["pontualidade"]
+    wb, itens, info = processar_pontualidade(conteudo)
+    aba_atrasos(wb, itens)
+    os.makedirs(PASTA_RELATORIO, exist_ok=True)
+    salvar_xlsx(wb, os.path.join(PASTA_RELATORIO, f"Pontualidade_{dia}.xlsx"))
+    # 1ª extração do dia na pontualidade = original (antes de qualquer ajuste), nunca sobrescrito
+    chave = f"{dia}_PONTUALIDADE"
+    arq = arquivo_original(chave)
+    if chave not in e["originais"] and not os.path.exists(arq):
+        salvar_xlsx(wb, arq)
+        e["originais"][chave] = {"arquivo": arq, "quando": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
+        log(f"Original da pontualidade guardado: {os.path.basename(arq)}")
+    e["pontualidade"] = {"dia": dia, "itens": itens, "baixado": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
+    salvar_estado(e)
+    janela = sum(1 for p in itens if na_janela(p))
+    log(f"{info['concluidas']} trechos Concluído; {len(itens)} batidas com atraso; "
+        f"{janela} entre {TOLERANCIA_MIN} e {ATRASO_MAX_MIN} min (janela padrão).")
+    return e["pontualidade"]
+
+
+def ajustadas():
+    """Chaves tarefa|tipo|estacao|hora já gravadas e confirmadas (para marcar ✔ na lista)."""
+    return {f'{h["tarefa"]}|{h["tipo"]}|{h["estacao"]}|{h["hora"]}' for h in carregar_estado()["historico"] if h.get("confirmado")}
+
+
+def ajustar_pontualidade(jms, itens, parar, log=print, progresso=None):
+    """Regrava as batidas atrasadas com o novo horário. Só grava se a batida no JMS ainda é a do relatório."""
+    fila = sorted([p for p in itens if p["novo"]], key=lambda p: 0 if p["tipo"] == "saida" else 1)
+    ok = puladas = erros = 0
+    log(f"Ajuste de pontualidade: {len(fila)} batidas na fila.")
+    for n, p in enumerate(fila, 1):
+        if parar.is_set():
+            log("Parado pelo usuário.")
+            break
+        rotulo = f'{p["tarefa"]} {"Saída" if p["tipo"] == "saida" else "Chegada"} {p["base"]} {p["real"]} → {p["novo"]}'
+        try:
+            r = jms.bater(p["tarefa"], p["tipo"], p["novo"], p["base"], esperado=p["real"])
+            if r.get("pulada"):
+                puladas += 1
+                log(f"PULADA {rotulo}: {r['motivo']}")
+            elif r["confirmado"]:
+                ok += 1
+                log(f"✔ {rotulo}")
+            else:
+                erros += 1
+                log(f"NÃO CONFIRMADA {rotulo}: JMS mostra {r['gravado'] or 'vazio'}")
+        except SessaoExpirada as ex:
+            erros += 1
+            log(f"ERRO {rotulo}: {ex} - ajuste interrompido.")
+            break
+        except Exception as ex:
+            erros += 1
+            log(f"ERRO {rotulo}: {ex}")
+        if progresso:
+            progresso(n, len(fila), ok, puladas, erros)
+        time.sleep(0.8)
+    log(f"Fim do ajuste: {ok} gravadas, {puladas} puladas, {erros} erros (de {len(fila)}).")
+    return ok, puladas, erros

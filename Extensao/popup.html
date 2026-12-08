@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Robô saída/chegada</title>
+<style>
+  body { font: 13px/1.35 "Segoe UI", Arial, sans-serif; margin: 0; width: 560px; color: #1f2328; background: #fff; }
+  header { background: #d5121d; color: #fff; padding: 10px 14px; display: flex; align-items: center; gap: 10px; }
+  header h1 { font-size: 15px; margin: 0; flex: 1; }
+  section { padding: 10px 14px; border-bottom: 1px solid #e5e7eb; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: #6b7280; margin: 0 0 8px; }
+  button { font: inherit; border: 1px solid #c9ccd1; background: #f6f7f8; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  button:hover { background: #eceef0; }
+  button.primario { background: #fff; color: #d5121d; border-color: #fff; font-weight: 600; }
+  button.bater { background: #d5121d; color: #fff; border-color: #d5121d; }
+  button.confirmar { background: #b45309; color: #fff; border-color: #b45309; }
+  button:disabled { opacity: .5; cursor: default; }
+  nav.abas { display: flex; border-bottom: 1px solid #e5e7eb; background: #fafafa; }
+  nav.abas .aba { flex: 1; border: 0; border-radius: 0; background: transparent; padding: 8px 10px; font-weight: 600; color: #6b7280;
+                  border-bottom: 3px solid transparent; }
+  nav.abas .aba.ativa { color: #d5121d; border-bottom-color: #d5121d; background: #fff; }
+  select { font: inherit; border: 1px solid #c9ccd1; border-radius: 4px; padding: 3px 4px; max-width: 260px; }
+  input { font: inherit; border: 1px solid #c9ccd1; border-radius: 4px; padding: 3px 6px; }
+  input.hora { width: 150px; font-family: Consolas, monospace; }
+  #status { font-size: 12px; color: #374151; }
+  .card { border: 1px solid #e5e7eb; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
+  .card .tit { font-weight: 600; }
+  .sub { color: #6b7280; font-size: 12px; }
+  .linha { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+  .tipo { width: 64px; font-weight: 600; }
+  .base { min-width: 130px; max-width: 150px; font-size: 12px; background: #f3f4f6; border-radius: 3px; padding: 2px 6px;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ok { color: #15803d; } .erro { color: #b91c1c; } .aviso { color: #b45309; }
+  .vazio { color: #6b7280; font-style: italic; }
+  #historico div { font-size: 12px; padding: 2px 0; border-bottom: 1px dotted #e5e7eb; }
+  #lista { max-height: 300px; overflow-y: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Robô de saída e chegada</h1>
+  <button id="baixar" class="primario">Baixar relatório (ontem)</button>
+</header>
+<nav class="abas">
+  <button data-modo="ontem" class="aba ativa">Ontem</button>
+  <button data-modo="hoje" class="aba">Hoje (IDs até 10:00)</button>
+</nav>
+<section><div id="status">...</div></section>
+<section>
+  <h2>Login do JMS (quando deslogar, a extensão preenche e clica em Entrar; o captcha é com você)</h2>
+  <div class="linha"><input id="loginUsuario" placeholder="Usuário (conta)" size="14" autocomplete="off">
+    <input id="loginSenha" type="password" placeholder="Senha" size="14" autocomplete="new-password">
+    <button id="loginSalvar">Salvar</button><button id="loginApagar">Apagar</button></div>
+  <div id="loginInfo" class="sub" style="margin-top:4px">A senha fica guardada só neste computador, dentro da extensão.</div>
+</section>
+<section>
+  <h2>Relatório original (antes das batidas - para multas)</h2>
+  <div class="linha"><select id="diaOriginal"></select><button id="original">Abrir relatório original</button>
+    <span id="originalInfo" class="sub"></span></div>
+</section>
+<section>
+  <h2>Bater todas</h2>
+  <div class="linha"><button id="lote" class="bater">Bater todas</button><button id="parar" style="display:none">Parar</button>
+    <span id="loteInfo" class="sub"></span></div>
+  <div class="sub" style="margin-top:6px">Recebem batida: <b>Concluído, Programado e Em Trânsito</b> (Planejado fica fora). Sem lacre/deslacre/Pedido mãe/base = nada é feito.</div>
+  <div id="loteLog" class="sub" style="max-height:110px;overflow-y:auto;margin-top:6px"></div>
+</section>
+<section>
+  <h2 id="tituloPend">Batidas pendentes</h2>
+  <div id="lista"></div>
+</section>
+<section>
+  <h2>Batida avulsa (por número da tarefa)</h2>
+  <div class="linha"><input id="tarefa" placeholder="SRTR..." size="22"><button id="consultar">Consultar</button></div>
+  <div id="avulsa"></div>
+</section>
+<section>
+  <h2>Últimas batidas</h2>
+  <div id="historico"></div>
+</section>
+<script src="popup.js"></script>
+<script src="login.js"></script>
+</body>
+</html>
