@@ -615,6 +615,22 @@ def ajuste_dia_planejado(lacre, partida, prevista):
     return fmt(ns), fmt(nc)
 
 
+def corrigir_chegada(checkout, deslacre, prevista):
+    """Chegada que já está ANTES (ou igual) da saída no relatório (usuário, 2026-12-17, ex. SETR22608487831):
+    mantém a saída e escolhe a 1ª chegada depois dela e não no futuro: deslacre -> chegada prevista - 20 ->
+    chegada prevista exata -> saída + 30. Devolve (horario, regra) ou ("", motivo)."""
+    co, agora = ler_data(checkout), datetime.now()
+    prev = ler_data(prevista)
+    opcoes = [(ler_data(deslacre), "hora do deslacre"),
+              (prev - timedelta(minutes=MINUTOS) if prev else None, f"chegada prevista - {MINUTOS} min"),
+              (prev, "chegada prevista (exata)"),
+              (co + timedelta(minutes=MINUTOS_CHEGADA_SEM_REF) if co else None, f"saída + {MINUTOS_CHEGADA_SEM_REF} min")]
+    for d, regra in opcoes:
+        if d and co and d > co and d <= agora:
+            return fmt(d), regra
+    return "", "nenhuma opção fica depois da saída"
+
+
 def chave_item(p):
     """Chave da pendência; a saída regravada (ajuste de dia) leva o horário, para não confundir com a saída já batida."""
     k = f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}'
@@ -728,6 +744,16 @@ def processar(conteudo, limite=None, inicio=None, com_franqueado=False):
             continue
         saida, chegada = vazio(r[i_saida]), vazio(r[i_cheg])
         if not saida and not chegada:
+            # as duas batidas existem: corrige a chegada que ficou antes (ou igual) da saída
+            co, ci = ler_data(r[i_saida]), ler_data(r[i_cheg])
+            if co and ci and ci <= co and STATUS_LOTE.match(status_curto(r[i_status])):
+                hora, regra = corrigir_chegada(r[i_saida], r[i_deslacre], r[i_prev])
+                regra = (f"CORREÇÃO: chegada {r[i_cheg]} antes da saída {r[i_saida]} -> {regra}" if hora
+                         else f"MANUAL: chegada {r[i_cheg]} antes da saída {r[i_saida]}; {regra}")
+                linhas_pend.append(["Chegada (corrigir)", r[i_dest] or "", hora or "MANUAL", regra, *[r[i] for i in i_pend]])
+                pendentes.append({"tarefa": t, "nome": str(r[i_nome] or ""), "status": status_curto(r[i_status]),
+                                  "placa": r[i_placa] or "", "chegada_prevista": str(r[i_prev] or ""), "tipo": "chegada",
+                                  "base": r[i_dest] or "", "hora": hora, "regra": regra, "esperado": str(r[i_cheg])})
             continue
         m = multi.get(t)
         so_ult, lib = bool(m and not m["liberada"]), bool(m and m["liberada"])
