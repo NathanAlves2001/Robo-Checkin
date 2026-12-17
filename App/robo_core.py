@@ -173,6 +173,15 @@ def ler_data(v):
     return datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]), int(m[6] or 0)) if m else None
 
 
+def mesmo_horario(a, b, tolerancia_s=2):
+    """Mesmo horário com tolerância de segundos: o relatório consolidado arredonda os segundos e a consulta da viagem
+    no JMS corta (ex.: relatório 22:02:27, JMS 22:02:26). Vazio só é igual a vazio."""
+    da, db = ler_data(a), ler_data(b)
+    if not da or not db:
+        return not da and not db
+    return abs((da - db).total_seconds()) <= tolerancia_s
+
+
 def fmt(d):
     return d.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -505,7 +514,7 @@ class JMS:
         antes = p["saida"] if tipo == "saida" else p["chegada"]
         if so_se_vazio and antes:
             return {"pulada": True, "motivo": f"já batida no JMS ({antes})", "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
-        if esperado is not None and ler_data(antes) != ler_data(esperado):
+        if esperado is not None and not mesmo_horario(antes, esperado):
             return {"pulada": True, "motivo": f"batida mudou no JMS (relatório {esperado}, agora {antes or 'vazia'})",
                     "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
         self._solicitar_e_aprovar(v, p, tipo, hora)
@@ -1099,6 +1108,9 @@ def conferencia_final(jms, modo, parar, log=print, pont_jan=None):
     if fila_lote(modo) and not parar.is_set():
         log("Conferência final: batendo o que ainda falta no relatório novo...")
         ok, _, _ = bater_todas(jms, modo, parar, log)
+        if ok and pont_jan and not parar.is_set():   # as batidas que acabaram de entrar também passam pela pontualidade
+            log("Conferência final: baixando de novo para a pontualidade ver as batidas que acabaram de entrar...")
+            baixar(jms, d["dia"], ini, fim, log, modo, d.get("dia_fim") or d["dia"], parar)
     # pontualidade de novo no relatório novo (pega as batidas atrasadas gravadas neste lote)
     if pont_jan and not parar.is_set():
         fila_pt = fila_pont_modo(modo, *pont_jan)
