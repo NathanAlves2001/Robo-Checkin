@@ -1212,8 +1212,8 @@ class App:
         dados = e["pendentes"].get(modo) or {}
         itens = dados.get("itens", [])
         tipo = self._tipo(t["filtro"])
-        feitas = {f'{h["tarefa"]}|{h["tipo"]}|{h["estacao"]}' for h in e["historico"] if h.get("confirmado")}
-        na_fila = {f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}' for p in core.fila_lote(modo, tipo)}
+        feitas = core.chaves_feitas(e)
+        na_fila = {core.chave_item(p) for p in core.fila_lote(modo, tipo)}
         cont = {"fila": 0, "feita": 0, "manual": 0, "fora": 0}
         mostradas = 0
         canc_on = True   # cancelamento é padrão (sempre no fim do Bater todas)
@@ -1223,7 +1223,7 @@ class App:
             if tipo and p["tipo"] != tipo:
                 continue
             mostradas += 1
-            k = f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}'
+            k = core.chave_item(p)
             if p["tarefa"] in canceladas:
                 sit, tag = "✖ cancelada", "cancelada"
             elif k in feitas:

@@ -565,6 +565,36 @@ def horario_batida(tipo, marco, pedido_mae, referencia, liberada, so_ultimo, bas
     return "", "MANUAL: " + "; ".join(recusas)
 
 
+def ajuste_dia_planejado(lacre, partida, prevista):
+    """Regra do usuário (2026-12-17): se o LACRE está numa data DIFERENTE (depois) da partida planejada, a saída e a
+    chegada vão para o horário planejado: saída = partida planejada - 20, chegada = chegada prevista - 20.
+    Lacre na MESMA data da partida planejada = segue o horário registrado no relatório (regra normal).
+    Devolve (nova_saida, nova_chegada) ou None se não for o caso."""
+    lc, pp, cp = ler_data(lacre), ler_data(partida), ler_data(prevista)
+    if not (lc and pp and cp) or lc.date() <= pp.date():
+        return None
+    M = timedelta(minutes=MINUTOS)
+    ns, nc = pp - M, cp - M
+    if not (ns < nc) or cp > datetime.now():   # incoerente / chegada planejada ainda não passou
+        return None
+    return fmt(ns), fmt(nc)
+
+
+def chave_item(p):
+    """Chave da pendência; a saída regravada (ajuste de dia) leva o horário, para não confundir com a saída já batida."""
+    k = f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}'
+    return k + f'|{p["hora"]}' if p.get("esperado") else k
+
+
+def chaves_feitas(e):
+    feitas = set()
+    for h in e["historico"]:
+        if h.get("confirmado"):
+            feitas.add(f'{h["tarefa"]}|{h["tipo"]}|{h["estacao"]}')
+            feitas.add(f'{h["tarefa"]}|{h["tipo"]}|{h["estacao"]}|{h["hora"]}')
+    return feitas
+
+
 # ----------------------------------------------------------------------------- limpeza + pendências
 def limpar(conteudo, com_franqueado=False):
     """Regra de limpeza (REG_ORIGEM->REG_DESTINO, padrão SPS->SPS, sem Cancelado/Franqueado/SPE/VOGAD/CLAUDIONOR, sem linhas vazias).
@@ -673,6 +703,19 @@ def processar(conteudo, limite=None, inicio=None, com_franqueado=False):
                             (hs[0] if saida else r[i_saida]), concl) if chegada else None
         if hc and hc[0] and em_transito(r[i_status]) and not chegada_planejada_passou(r[i_prev]):
             hc = ("", f"AGUARDANDO: Em Trânsito e a chegada planejada ({r[i_prev] or 'sem data'}) ainda não passou")
+        # lacre numa data depois da partida planejada: saída e chegada vão para o horário planejado
+        # (só viagem de 1 trecho, chegada ainda sem batida e sem deslacre)
+        aj = (ajuste_dia_planejado(r[i_lacre], r[i_part], r[i_prev])
+              if chegada and not m and vazio(r[i_deslacre]) else None)
+        aj_regravar = False
+        if aj:
+            hc = (aj[1], f"chegada prevista - {MINUTOS} min (AJUSTE DE DIA: lacre {r[i_lacre]} em data depois da "
+                         f"partida planejada {r[i_part]}; saída = {aj[0]})")
+            if saida:   # saída ainda sem batida: já vai com o horário planejado
+                hs = (aj[0], f"partida planejada - {MINUTOS} min (AJUSTE DE DIA: lacre {r[i_lacre]} em data depois "
+                             f"da partida planejada)")
+            elif ler_data(r[i_saida]) != ler_data(aj[0]):   # saída já batida em outro horário: regrava
+                aj_regravar = True
         if m:
             hs = (hs[0], hs[1] + f' [{m["motivo"]}]') if hs else None
             hc = (hc[0], hc[1] + f' [{m["motivo"]}]') if hc else None
@@ -682,9 +725,16 @@ def processar(conteudo, limite=None, inicio=None, com_franqueado=False):
         if saida:
             linhas_pend.append(["Saída", r[i_orig] or "", hs[0] or "MANUAL", hs[1], *outras])
             pendentes.append({**base, "tipo": "saida", "base": r[i_orig] or "", "hora": hs[0], "regra": hs[1]})
+        if aj_regravar:
+            rs_ = (f"AJUSTE DE DIA: saída {r[i_saida]} regravada para partida planejada - {MINUTOS} min "
+                   f"(lacre {r[i_lacre]} em data depois da partida planejada)")
+            linhas_pend.append(["Saída (regravar)", r[i_orig] or "", aj[0], rs_, *outras])
+            pendentes.append({**base, "tipo": "saida", "base": r[i_orig] or "", "hora": aj[0], "regra": rs_,
+                              "esperado": str(r[i_saida])})
         if chegada:
             linhas_pend.append(["Chegada", r[i_dest] or "", hc[0] or "MANUAL", hc[1], *outras])
-            pendentes.append({**base, "tipo": "chegada", "base": r[i_dest] or "", "hora": hc[0], "regra": hc[1]})
+            pendentes.append({**base, "tipo": "chegada", "base": r[i_dest] or "", "hora": hc[0], "regra": hc[1],
+                              **({"depende_saida": True} if aj else {})})
 
     wp = novo.create_sheet(ABA_PENDENCIAS)
     cab_p = ["Batida pendente", "Base que faz a batida", "Horário a bater", "Regra do horário", *COLS_PENDENCIA]
@@ -938,9 +988,9 @@ def fila_lote(modo, tipo=None):
     """tipo = None (todas), "saida" ou "chegada" (filtro de tipo de batida)."""
     e = carregar_estado()
     itens = (e["pendentes"].get(modo) or {}).get("itens", [])
-    feitas = {f'{h["tarefa"]}|{h["tipo"]}|{h["estacao"]}' for h in e["historico"] if h.get("confirmado")}
+    feitas = chaves_feitas(e)
     fila = [p for p in itens if p["hora"] and STATUS_LOTE.match(p["status"]) and (not tipo or p["tipo"] == tipo)
-            and f'{p["tarefa"]}|{p["tipo"]}|{p["base"]}' not in feitas
+            and chave_item(p) not in feitas
             and not (p["tipo"] == "chegada" and em_transito(p["status"]) and not chegada_planejada_passou(p["chegada_prevista"]))]
     fila.sort(key=lambda p: 0 if p["tipo"] == "saida" else 1)   # saídas antes das chegadas
     return fila
@@ -949,6 +999,7 @@ def fila_lote(modo, tipo=None):
 def bater_todas(jms, modo, parar, log=print, progresso=None, tipo=None):
     fila = fila_lote(modo, tipo)
     ok = puladas = erros = 0
+    sem_ajuste = set()   # tarefas cuja saída do ajuste de dia não foi regravada (a chegada dela não é batida)
     log(f"Lote {MODOS[modo]['nome']}{' - só ' + ('saídas' if tipo == 'saida' else 'chegadas') if tipo else ''}: "
         f"{len(fila)} batidas na fila.")
     for n, p in enumerate(fila, 1):
@@ -956,13 +1007,24 @@ def bater_todas(jms, modo, parar, log=print, progresso=None, tipo=None):
             log("Parado pelo usuário.")
             break
         rotulo = f'{p["tarefa"]} {"Saída" if p["tipo"] == "saida" else "Chegada"} {p["base"]} {p["hora"]}'
+        if p.get("esperado"):
+            rotulo += f' (regrava {p["esperado"]} - ajuste de dia)'
+        if p.get("depende_saida") and p["tarefa"] in sem_ajuste:
+            puladas += 1
+            log(f"PULADA {rotulo}: a saída não foi gravada no horário planejado (ajuste de dia), então a chegada não é batida")
+            continue
+        certo = False
         try:
-            r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], so_se_vazio=True)
+            if p.get("esperado"):
+                r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], esperado=p["esperado"])
+            else:
+                r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], so_se_vazio=True)
             if r.get("pulada"):
                 puladas += 1
                 log(f"PULADA {rotulo}: {r['motivo']}")
             elif r["confirmado"]:
                 ok += 1
+                certo = True
                 log(f"✔ {rotulo}")
             else:
                 erros += 1
@@ -974,6 +1036,8 @@ def bater_todas(jms, modo, parar, log=print, progresso=None, tipo=None):
         except Exception as ex:   # segue para a próxima
             erros += 1
             log(f"ERRO {rotulo}: {ex}")
+        if p["tipo"] == "saida" and not certo:   # chegada do ajuste de dia depende desta saída
+            sem_ajuste.add(p["tarefa"])
         if progresso:
             progresso(n, len(fila), ok, puladas, erros)
         time.sleep(0.8)
