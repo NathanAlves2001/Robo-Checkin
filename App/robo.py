@@ -367,6 +367,8 @@ class App:
         self.fila_ui = queue.Queue()
         self.parar = threading.Event()
         self.ocupado = False
+        _e = core.carregar_estado()   # regionais da limpeza (padrão SPS->SPS; "regional" = versão anterior, 1 campo)
+        core.set_regional(_e.get("regional_origem") or _e.get("regional"), _e.get("regional_destino") or _e.get("regional"))
 
         raiz.title("Robô de saída e chegada - JMS")
         try:
@@ -388,7 +390,9 @@ class App:
         titulo = tk.Frame(topo, bg=VERMELHO)
         titulo.pack(side="left")
         tk.Label(titulo, text="Robô de saída e chegada", bg=VERMELHO, fg="white", font=(FONTE, 13, "bold")).pack(anchor="w")
-        tk.Label(titulo, text="Linha secundária · Regional SPS · JMS", bg=VERMELHO, fg="#FFD9DC", font=(FONTE, 9)).pack(anchor="w")
+        self.lbl_regional = tk.Label(titulo, text=f"Linha secundária · Regional {core.REGIONAL} · JMS", bg=VERMELHO,
+                                     fg="#FFD9DC", font=(FONTE, 9))
+        self.lbl_regional.pack(anchor="w")
         self.lbl_token = tk.Label(topo, bg="white", fg=GRAFITE, font=(FONTE, 9, "bold"), padx=12, pady=5)
         self.lbl_token.pack(side="right", padx=16)
         tk.Frame(raiz, bg=GRAFITE, height=3).pack(fill="x")
@@ -458,6 +462,14 @@ class App:
         ttk.Entry(barra, textvariable=t["h_ini"], width=6, font=(FONTE, 10), justify="center").pack(side="left", padx=4)
         ttk.Label(barra, text="até", style="Info.TLabel").pack(side="left")
         ttk.Entry(barra, textvariable=t["h_fim"], width=6, font=(FONTE, 10), justify="center").pack(side="left", padx=(4, 10))
+        # regionais: a limpeza mantém só viagens com regional de saída = origem E de chegada = destino (padrão SPS->SPS)
+        for chave, rot, val in (("reg_origem", "Regional origem:", core.REG_ORIGEM), ("reg_destino", "destino:", core.REG_DESTINO)):
+            ttk.Label(barra, text=rot, style="Info.TLabel").pack(side="left", padx=(6, 4))
+            t[chave] = tk.StringVar(value=val)
+            en_reg = ttk.Entry(barra, textvariable=t[chave], width=7, font=(FONTE, 10, "bold"), justify="center")
+            en_reg.pack(side="left")
+            en_reg.bind("<FocusOut>", lambda e: self._regional_salvar(modo))
+            en_reg.bind("<Return>", lambda e: self._regional_salvar(modo))
 
         barra2.pack(fill="x", pady=(8, 0))
         for b in ("baixar", "lote", "parar", "uma", "abrir"):
@@ -612,6 +624,22 @@ class App:
         partes = [p for p in re.split(r"[\s,;]+", str(texto or "").strip()) if p]
         hs = [completar_hhmm(p) for p in partes]
         return None if not hs or None in hs else sorted(set(hs))
+
+    def _regional_salvar(self, modo):
+        t = self.telas.get(modo)
+        if not t:
+            return core.REGIONAL
+        antes = core.REGIONAL
+        nova = core.set_regional(t["reg_origem"].get(), t["reg_destino"].get())
+        t["reg_origem"].set(core.REG_ORIGEM)
+        t["reg_destino"].set(core.REG_DESTINO)
+        if nova != antes:
+            e = core.carregar_estado()
+            e["regional_origem"], e["regional_destino"] = core.REG_ORIGEM, core.REG_DESTINO
+            core.salvar_estado(e)
+            self.lbl_regional.configure(text=f"Linha secundária · Regional {nova} · JMS")
+            self.log(f"Regional (origem->destino) alterada: {antes} para {nova}. Baixe o relatório de novo para aplicar a nova regional.")
+        return nova
 
     def _auto_salvar(self, modo, ligou=False):
         t = self.telas.get(modo)
@@ -1303,6 +1331,7 @@ class App:
             return
         t["h_ini"].set(ini)
         t["h_fim"].set(fim)
+        self._regional_salvar(modo)
         self.rodar("baixar", lambda: core.baixar(self.jms, d.strftime("%Y-%m-%d"), ini, fim, self.log, modo,
                                                  d_fim.strftime("%Y-%m-%d"), self.parar), modo)
 
@@ -1326,6 +1355,11 @@ class App:
         fila_c = core.fila_cancelar(modo)
         if not (core.carregar_estado()["pendentes"].get(modo) or {}).get("dia"):
             messagebox.showinfo("Bater todas", "Baixe o relatório primeiro.")
+            return
+        reg_baixada = core.texto_regional((core.carregar_estado()["pendentes"].get(modo) or {}).get("regional"))
+        if reg_baixada != self._regional_salvar(modo):
+            messagebox.showwarning("Regional", f"O relatório na tela foi baixado com a regional {reg_baixada}, mas os campos "
+                                               f"Regional origem/destino estão {core.REGIONAL}.\n\nClique em Baixar relatório de novo.")
             return
         msg = f"Gravar {len(fila)} batidas que faltam no JMS ({core.MODOS[modo]['nome']}{so})?\n\n"
         if jan:

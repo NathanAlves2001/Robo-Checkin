@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import openpyxl
 from openpyxl.utils import get_column_letter
@@ -30,7 +31,32 @@ ARQ_ESTADO = os.path.join(PASTA_ESTADO, "estado.json")
 
 # ----------------------------------------------------------------------------- regras (iguais à extensão)
 GW = "https://gw.jtjms-br.com/transportation"
-FILTROS = {"Regional de saída do carro": "SPS", "Regional de chegada do carro": "SPS"}
+# regionais da limpeza (editáveis na aba BRDrive; salvas em e["regional_origem"] / e["regional_destino"])
+REG_ORIGEM = "SPS"    # "Regional de saída do carro"
+REG_DESTINO = "SPS"   # "Regional de chegada do carro"
+REGIONAL = "SPS->SPS"
+
+
+def set_regional(origem, destino=None):
+    """Define as regionais de origem e destino (ex.: SPS, SPE). Vazio = SPS. Devolve o texto 'ORIGEM->DESTINO'."""
+    global REG_ORIGEM, REG_DESTINO, REGIONAL
+    REG_ORIGEM = str(origem or "").strip().upper() or "SPS"
+    REG_DESTINO = str(destino or "").strip().upper() or "SPS"
+    REGIONAL = f"{REG_ORIGEM}->{REG_DESTINO}"
+    return REGIONAL
+
+
+def texto_regional(valor):
+    """Normaliza o que ficou gravado no estado: 'SPS' (versão anterior) = 'SPS->SPS'."""
+    v = str(valor or "SPS").strip().upper()
+    return v if "->" in v else f"{v}->{v}"
+
+
+ULTIMAS_REGIONAIS = {}   # contagem "SAÍDA->CHEGADA" da última limpeza (mostrada no Registro)
+
+
+def filtros():
+    return {"Regional de saída do carro": REG_ORIGEM, "Regional de chegada do carro": REG_DESTINO}
 EXCLUIR = {
     "Status da tarefa": ["Cancelado"],
     "Tipo de transportador": ["Franqueado"],
@@ -245,21 +271,37 @@ class JMS:
         return j.get("data")
 
     # ---- relatório
-    def baixar_relatorio(self, ini, fim, log=print):
+    def baixar_relatorio(self, ini, fim, log=print, parar=None):
         filtro = {"plannedDepartureStartTime": ini, "plannedDepartureEndTime": fim}
         rel = self.chamar("GET", "/tmsBranchShipmentEvent/report", {"current": 1, "size": 20, **filtro, "source": 1})
         total = (rel or {}).get("total") or 0
         if not total:
             return None, 0
         log(f"{total} viagens no JMS - pedindo exportação...")
-        task_id = str(self.chamar("GET", "/tmsExportTransportReport/branchReportExport",
-                                  {"current": 1, "size": 20, **filtro, "source": 2, "count": total}))
+        # o JMS aceita UMA exportação por vez por usuário: com outra em andamento responde code 1000002
+        # ("已有未完成任务,请10分钟之后再导出"); espera e tenta de novo (até ~12 min) em vez de dar erro
+        espera = 0
+        while True:
+            try:
+                task_id = str(self.chamar("GET", "/tmsExportTransportReport/branchReportExport",
+                                          {"current": 1, "size": 20, **filtro, "source": 2, "count": total}))
+                break
+            except ErroJMS as ex:
+                if "1000002" not in str(ex) or espera >= 720:
+                    raise
+                if espera == 0:
+                    log("o JMS ainda está terminando outra exportação (só aceita uma por vez) - aguardando para pedir de novo...")
+                for _ in range(30):
+                    if parar is not None and parar.is_set():
+                        raise ErroJMS("Download parado pelo usuário (nada foi salvo).")
+                    time.sleep(1)
+                espera += 30
         hoje = datetime.now()
         t_ini = (hoje - timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
         t_fim = hoje.strftime("%Y-%m-%d 23:59:59")
         oss = None
-        for _ in range(48):
-            time.sleep(5)
+        for i in range(60):
+            time.sleep(3 if i < 5 else 5)
             lista = self.chamar("GET", "/tmsExportTransportReport/task",
                                 {"endTime": t_fim, "startTime": t_ini, "current": 1, "size": 20, "moduleType": ""})
             t = next((r for r in (lista or {}).get("records", []) if str(r.get("id")) == task_id), None)
@@ -285,34 +327,48 @@ class JMS:
             "shipmentNos": [tarefa], "countryId": "1"}, rota)
         return next((r for r in (pag or {}).get("records", []) if r.get("shipmentNo") == tarefa), None)
 
+    def _abertas_no_bloco(self, ini, fim, achados):
+        """Planejado/Programado com partida planejada de ini a fim ('AAAA-MM-DD'), página a página (100 por página)."""
+        for estado in (ESTADO_PLANEJADO, ESTADO_PROGRAMADO):
+            pagina = 1
+            while True:
+                pag = self.chamar("POST", "/tmsnewBranchShipment/page", None, {
+                    "current": pagina, "size": 100, "startDepartureTime": f"{ini} 00:00:00",
+                    "endDepartureTime": f"{fim} 23:59:59", "shipmentState": estado,
+                    "countryId": "1"}, ROTA_CANCELAR) or {}
+                regs = pag.get("records") or []
+                for r in regs:
+                    if (r.get("shipmentState") in (ESTADO_PLANEJADO, ESTADO_PROGRAMADO) and r.get("shipmentNo")
+                            and r.get("startFinancialCenterDesc") == REG_ORIGEM and r.get("endFinancialCenterDesc") == REG_DESTINO):
+                        achados[r["shipmentNo"]] = {
+                            "tarefa": r["shipmentNo"], "nome": r.get("shipmentSimpleName") or r.get("shipmentName") or "",
+                            "status": "Planejado" if r["shipmentState"] == ESTADO_PLANEJADO else "Programado",
+                            "placa": r.get("plateNumber") or "", "lacre": "Gestão de tarefas",
+                            "dia": str(r.get("plannedDepartureTime") or ini)[:10]}
+                if len(regs) < 100 or pagina >= int(pag.get("pages") or 1):
+                    break
+                pagina += 1
+                time.sleep(0.3)
+
     def listar_abertas(self, dia_ini, dia_fim, log=print):
         """Gestão de tarefas: TODOS os IDs ainda Planejado / Programado com partida planejada no período
-        (não depende do relatório consolidado). Consulta dia a dia, página a página."""
+        (não depende do relatório consolidado). Consulta MÊS A MÊS (antes era dia a dia: 4 anos = ~2.900 consultas),
+        página a página; se o JMS recusar o mês inteiro, aquele mês é consultado dia a dia."""
         achados = {}
-        d, fim = datetime.strptime(dia_ini, "%Y-%m-%d"), datetime.strptime(dia_fim, "%Y-%m-%d")
-        while d <= fim:
-            log(f"Gestão de tarefas: consultando {d:%d/%m/%Y}... ({len(achados)} em aberto até agora)")
-            for estado in (ESTADO_PLANEJADO, ESTADO_PROGRAMADO):
-                pagina = 1
-                while True:
-                    pag = self.chamar("POST", "/tmsnewBranchShipment/page", None, {
-                        "current": pagina, "size": 100, "startDepartureTime": d.strftime("%Y-%m-%d 00:00:00"),
-                        "endDepartureTime": d.strftime("%Y-%m-%d 23:59:59"), "shipmentState": estado,
-                        "countryId": "1"}, ROTA_CANCELAR) or {}
-                    regs = pag.get("records") or []
-                    for r in regs:
-                        if (r.get("shipmentState") in (ESTADO_PLANEJADO, ESTADO_PROGRAMADO) and r.get("shipmentNo")
-                                and r.get("startFinancialCenterDesc") == "SPS" and r.get("endFinancialCenterDesc") == "SPS"):
-                            achados[r["shipmentNo"]] = {
-                                "tarefa": r["shipmentNo"], "nome": r.get("shipmentSimpleName") or r.get("shipmentName") or "",
-                                "status": "Planejado" if r["shipmentState"] == ESTADO_PLANEJADO else "Programado",
-                                "placa": r.get("plateNumber") or "", "lacre": "Gestão de tarefas",
-                                "dia": str(r.get("plannedDepartureTime") or d.strftime("%Y-%m-%d"))[:10]}
-                    if len(regs) < 100 or pagina >= int(pag.get("pages") or 1):
-                        break
-                    pagina += 1
-                    time.sleep(0.3)
-            d += timedelta(days=1)
+        blocos = meses_do_periodo(dia_ini, dia_fim)
+        for n, (a, b) in enumerate(blocos, 1):
+            log(f"Gestão de tarefas: mês {n}/{len(blocos)} ({a[8:]}/{a[5:7]} a {b[8:]}/{b[5:7]}/{b[:4]})... "
+                f"({len(achados)} em aberto até agora)")
+            try:
+                self._abertas_no_bloco(a, b, achados)
+            except SessaoExpirada:
+                raise
+            except ErroJMS as ex:
+                log(f"Gestão de tarefas: o JMS recusou o mês inteiro ({ex}) - consultando dia a dia.")
+                d, fim = datetime.strptime(a, "%Y-%m-%d"), datetime.strptime(b, "%Y-%m-%d")
+                while d <= fim:
+                    self._abertas_no_bloco(d.strftime("%Y-%m-%d"), d.strftime("%Y-%m-%d"), achados)
+                    d += timedelta(days=1)
         return list(achados.values())
 
     def cancelar(self, tarefa, dia):
@@ -511,7 +567,7 @@ def horario_batida(tipo, marco, pedido_mae, referencia, liberada, so_ultimo, bas
 
 # ----------------------------------------------------------------------------- limpeza + pendências
 def limpar(conteudo, com_franqueado=False):
-    """Regra de limpeza (SPS->SPS, sem Cancelado/Franqueado/SPE/VOGAD/CLAUDIONOR, sem linhas vazias).
+    """Regra de limpeza (REG_ORIGEM->REG_DESTINO, padrão SPS->SPS, sem Cancelado/Franqueado/SPE/VOGAD/CLAUDIONOR, sem linhas vazias).
     conteudo = bytes do xlsx do JMS, ou {"titulo": ..., "linhas": [cabeçalho, linha, ...]} (período juntado mês a mês).
     com_franqueado=True mantém Franqueado e SPE JET / VOGAD / CLAUDIONOR (para BATER e CANCELAR); o original das multas fica sem eles.
     Devolve (workbook_limpo, cab, col, dados, filtradas)."""
@@ -530,10 +586,16 @@ def limpar(conteudo, com_franqueado=False):
             raise ErroJMS(f'Coluna "{nome}" não encontrada no arquivo - planilha NÃO foi salva')
         return cab.index(nome)
 
-    manter = [(col(c), v) for c, v in FILTROS.items()]
+    manter = [(col(c), v) for c, v in filtros().items()]
     remover = [(col(c), [normalizar(x) for x in vs]) for c, vs in EXCLUIR.items()
                if not (com_franqueado and c in ("Tipo de transportador", "Nome completo do transportador"))]
     dados = [r for r in linhas[1:] if any(not vazio(v) for v in r)]
+    global ULTIMAS_REGIONAIS
+    ULTIMAS_REGIONAIS = {}
+    i_s, i_c = manter[0][0], manter[1][0]
+    for r in dados:
+        k = f'{str(r[i_s] if r[i_s] is not None else "").strip() or "(vazio)"}->{str(r[i_c] if r[i_c] is not None else "").strip() or "(vazio)"}'
+        ULTIMAS_REGIONAIS[k] = ULTIMAS_REGIONAIS.get(k, 0) + 1
     filtradas = [r for r in dados
                  if all(str(r[i] if r[i] is not None else "").strip() == v for i, v in manter)
                  and not any(normalizar(r[i]).startswith(v) for i, vs in remover for v in vs)]
@@ -701,9 +763,19 @@ def chave_original(dia, hora_fim):
     return f"{dia}_HOJE_ate_{hh}h" + ("" if mm == "00" else mm)
 
 
+def sufixo_regional():
+    """SPS->SPS (padrão) não muda os nomes; outra combinação ganha _<ORIGEM> (iguais) ou _<ORIGEM>-<DESTINO>."""
+    if REG_ORIGEM == REG_DESTINO:
+        return "" if REG_ORIGEM == "SPS" else f"_{REG_ORIGEM}"
+    return f"_{REG_ORIGEM}-{REG_DESTINO}"
+
+
 def arquivo_brdrive(dia, dia_fim=None):
     nome = dia if not dia_fim or dia_fim == dia else f"{dia}_a_{dia_fim}"
-    return os.path.join(PASTA_RELATORIO, f"Relatorio_BRDrive_{nome}.xlsx")
+    return os.path.join(PASTA_RELATORIO, f"Relatorio_BRDrive_{nome}{sufixo_regional()}.xlsx")
+
+
+MESES_SIMULTANEOS = 1   # o JMS só aceita UMA exportação por vez por usuário (code 1000002): não aumentar
 
 
 def meses_do_periodo(dia, dia_fim):
@@ -722,30 +794,58 @@ def baixar_periodo(jms, dia, dia_fim, log=print, parar=None):
     """Baixa o relatório mês a mês e junta tudo. Devolve bytes (1 bloco) ou {"titulo", "linhas"} (vários), ou None."""
     blocos = meses_do_periodo(dia, dia_fim)
     if len(blocos) == 1:
-        conteudo, _ = jms.baixar_relatorio(f"{dia} 00:00:00", f"{dia_fim} 23:59:59", log)
+        conteudo, _ = jms.baixar_relatorio(f"{dia} 00:00:00", f"{dia_fim} 23:59:59", log, parar)
         return conteudo
-    titulo, linhas = None, []
-    for n, (a, b) in enumerate(blocos, 1):
-        if parar is not None and parar.is_set():
-            raise ErroJMS("Download parado pelo usuário (nada foi salvo).")
+    # vários meses: um por vez (o JMS recusa exportações simultâneas do mesmo usuário - testado 2026-12-10)
+    falhou = threading.Event()   # um mês deu erro: os que ainda não começaram nem pedem exportação
+
+    def um_mes(n, a, b):
+        if falhou.is_set() or (parar is not None and parar.is_set()):
+            return None
         log(f"Mês {n}/{len(blocos)}: partida planejada de {a} a {b}...")
-        conteudo, _ = jms.baixar_relatorio(f"{a} 00:00:00", f"{b} 23:59:59", log)
+        conteudo, _ = jms.baixar_relatorio(f"{a} 00:00:00", f"{b} 23:59:59", lambda m: log(f"Mês {n}/{len(blocos)}: {m}"), parar)
         if not conteudo:
             log(f"Mês {n}/{len(blocos)}: nenhuma viagem.")
-            continue
+            return []
         ws = openpyxl.load_workbook(BytesIO(conteudo)).worksheets[0]
         rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        log(f"Mês {n}/{len(blocos)}: {max(len(rows) - 1, 0)} linhas.")
+        return (ws.title, rows)
+
+    res = {}
+    with ThreadPoolExecutor(max_workers=min(MESES_SIMULTANEOS, len(blocos))) as ex:
+        futs = {ex.submit(um_mes, n, a, b): n for n, (a, b) in enumerate(blocos, 1)}
+        try:
+            for f in as_completed(futs):
+                res[futs[f]] = f.result()
+                feitos = len(res)
+                if feitos < len(blocos) and MESES_SIMULTANEOS > 1:
+                    log(f"Download: {feitos} de {len(blocos)} meses prontos.")
+        except BaseException:
+            falhou.set()
+            for f in futs:
+                f.cancel()
+            raise
+    if parar is not None and parar.is_set():
+        raise ErroJMS("Download parado pelo usuário (nada foi salvo).")
+    titulo, linhas = None, []
+    for n in range(1, len(blocos) + 1):   # junta na ordem dos meses
+        r = res.get(n)
+        if not r:
+            continue
+        nome_aba, rows = r
         if not rows:
             continue
+        ws_title = nome_aba
         cab = [str(c if c is not None else "").strip() for c in rows[0]]
         if titulo is None:
-            titulo, cab0 = ws.title, cab
+            titulo, cab0 = ws_title, cab
             linhas.append(rows[0])
         elif cab != cab0:   # colunas em outra ordem: reordena pelo nome
             idx = [cab.index(c) if c in cab else None for c in cab0]
             rows = [rows[0]] + [[r[i] if i is not None else None for i in idx] for r in rows[1:]]
         linhas.extend(rows[1:])
-        log(f"Mês {n}/{len(blocos)}: {len(rows) - 1} linhas.")
+    log(f"Download concluído: {len(linhas) - 1 if linhas else 0} linhas em {len(blocos)} meses.")
     return {"titulo": titulo, "linhas": linhas} if titulo else None
 
 
@@ -772,12 +872,13 @@ def baixar(jms, dia, hora_ini="00:00", hora_fim="23:59", log=print, modo="brdriv
     dia_todo = hora_ini == "00:00" and hora_fim == "23:59"
     janela = f"{hora_ini} até {hora_fim}"
     periodo = dia if um_dia else f"{dia} a {dia_fim}"
-    log(f"[{MODOS[modo]['nome']}] baixando relatório da partida planejada em {periodo} ({janela})...")
+    log(f"[{MODOS[modo]['nome']}] baixando relatório da partida planejada em {periodo} ({janela}) · regional {REGIONAL} (origem->destino)...")
     conteudo = baixar_periodo(jms, dia, dia_fim, log, parar)
     if not conteudo:
         log(f"Nenhuma viagem com partida planejada em {periodo}.")
         e = carregar_estado()
         e["pendentes"][modo] = {"dia": dia, "dia_fim": dia_fim, "janela": janela, "itens": [], "pont": [], "cancelar": [], "arquivo": "",
+                                "regional": REGIONAL,
                                 "baixado": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
         salvar_estado(e)
         return e["pendentes"][modo]
@@ -799,7 +900,7 @@ def baixar(jms, dia, hora_ini="00:00", hora_fim="23:59", log=print, modo="brdriv
     # 1ª extração do dia = original para as multas (nunca sobrescrito); só quando é um dia só
     e = carregar_estado()
     if um_dia:
-        chave = chave_original(dia, hora_fim)
+        chave = chave_original(dia, hora_fim) + sufixo_regional()
         arq = arquivo_original(chave)
         if dia not in ORIGINAIS_A_PARTE and chave not in e["originais"] and not os.path.exists(arq):
             wb_multas, _, _ = processar(conteudo, limite, inicio)   # planilha de multas SEM Franqueado
@@ -808,13 +909,16 @@ def baixar(jms, dia, hora_ini="00:00", hora_fim="23:59", log=print, modo="brdriv
             log(f"Original para multas guardado: {os.path.basename(arq)}")
     e["pendentes"][modo] = {"dia": dia, "dia_fim": dia_fim, "janela": janela, "itens": pendentes, "pont": pont,
                             "cancelar": info["cancelar"], "status_ids": info["status_ids"],
-                            "hora_ini": hora_ini, "hora_fim": hora_fim,
+                            "hora_ini": hora_ini, "hora_fim": hora_fim, "regional": REGIONAL,
                             "arquivo": arq_rel, "baixado": datetime.now().strftime("%d/%m/%Y %H:%M:%S")}
     salvar_estado(e)
     com_hora = sum(1 for p in pendentes if p["hora"] and STATUS_LOTE.match(p["status"]))
-    log(f"{info['mantidas']} de {info['lidas']} linhas mantidas. Pendências: {len(pendentes)} "
+    log(f"Regional {REGIONAL}: {info['mantidas']} de {info['lidas']} linhas mantidas. Pendências: {len(pendentes)} "
         f"({com_hora} com horário)" + (f"; {info['ids_fora']} IDs fora de {janela} ficaram de fora" if limite else "") + "."
         + f" Pontualidade: {len(pont)} batidas Concluído com atraso.")
+    regs = sorted(ULTIMAS_REGIONAIS.items(), key=lambda kv: -kv[1])
+    log("Regionais no relatório (saída->chegada: linhas): " + ", ".join(f"{k}: {v}" for k, v in regs[:15])
+        + (f" ... (+{len(regs) - 15})" if len(regs) > 15 else ""))
     return e["pendentes"][modo]
 
 

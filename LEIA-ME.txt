@@ -1,0 +1,6 @@
+1) Extraia esta pasta (ex.: Documentos).
+2) Chrome: chrome://extensions > Modo do desenvolvedor > Carregar sem compactacao > escolha a pasta Extensao.
+3) Entre no JMS pelo Chrome.
+4) Abra 'Robo de saida e chegada.exe' (a 1a vez pode levar ~30 s).
+5) Coloque na pasta Imagens do computador a foto com o nome 'saida e chegada' (.jpg ou .png).
+   Ela e anexada em toda batida (o JMS agora faz a batida pelo 'Ajuste de IDs de secundaria', com foto e aprovacao).
