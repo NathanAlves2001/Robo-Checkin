@@ -5,6 +5,7 @@ da extensão (Chrome logado) pelo servidor local em robo.py.
 """
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -43,6 +44,7 @@ COLS_PENDENCIA = ["Número da tarefa", "Nome da tarefa", "Status da tarefa", "Pl
                   COL_SAIDA, "Tempo real de chegada", COL_CHEGADA, "hora de deslacre"]
 ABA_PENDENCIAS = "Pendencias"
 MINUTOS = 20
+MINUTOS_CHEGADA_SEM_REF = 30   # chegada sem referência (sem deslacre e sem Pedido mãe) = check-out + 30 (usuário, 2026-12-17)
 STATUS_LOTE = re.compile(r"^(Conclu|Programado|Em Tr)", re.I)   # Planejado fica fora
 HORA_LIMITE_HOJE = "10:00:00"
 MODOS = {"brdrive": {"nome": "Batida BRDrive"}}   # antigas abas Ontem + Hoje juntas (data e horário escolhidos)
@@ -56,6 +58,67 @@ TRACK = {"saida": 1, "chegada": 0}   # confirmado nos HARs (saída = 1ª parada,
 # cancelamento (HAR Cancelar.har): Gestão de tarefas > Cancelar tarefa
 ROTA_CANCELAR = ("branchTaskNewCancel",
                  "%E8%BF%90%E5%8A%9B%E5%B9%B3%E5%8F%B0%3E%E6%94%AF%E7%BA%BF%E8%BF%90%E8%BE%93%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E7%AE%A1%E7%90%86%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E7%AE%A1%E7%90%86%3E%E4%BB%BB%E5%8A%A1%E4%BD%9C%E5%BA%9F")
+# batida nova (HAR "saida e chegada.har", 2026-12-17): o jeito antigo (track/again) não existe mais.
+# Agora é "Ajuste de IDs de secundária": foto -> solicitação (tmsBranchShipmentAudit/add) -> aprovação (audit).
+ROTA_AJUSTE = ("branchtaskorderadjustment",
+               "%E8%BF%90%E5%8A%9B%E5%B9%B3%E5%8F%B0%3E%E6%94%AF%E7%BA%BF%E8%BF%90%E8%BE%93%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E5%8D%95%E8%B0%83%E6%95%B4%3E%E6%94%AF%E7%BA%BF%E4%BB%BB%E5%8A%A1%E5%8D%95%E8%B0%83%E6%95%B4")
+NOME_IMAGEM = "saida e chegada"   # foto anexada em toda batida, na pasta Imagens do computador
+EXT_IMAGEM = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+AUDIT_PENDENTE, AUDIT_APROVADO = 1, 2
+
+
+def pastas_imagens():
+    """Pastas onde procurar a foto: Imagens do Windows (pasta conhecida, mesmo se estiver no OneDrive),
+    Imagens/Pictures do usuário e dos OneDrives, e a pasta do robô."""
+    pastas = []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+        # FOLDERID_Pictures {33E28130-4E1E-4676-835A-98395C3BC3BB}
+        g = GUID(0x33E28130, 0x4E1E, 0x4676, (ctypes.c_ubyte * 8)(0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB))
+        p = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(p)) == 0:
+            pastas.append(p.value)
+            ctypes.windll.ole32.CoTaskMemFree(p)
+    except Exception:
+        pass
+    casa = os.path.expanduser("~")
+    raizes = [casa] + [os.environ[k] for k in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer") if os.environ.get(k)]
+    try:
+        raizes += [os.path.join(casa, n) for n in os.listdir(casa) if n.lower().startswith("onedrive")]
+    except OSError:
+        pass
+    for r in raizes:
+        pastas += [os.path.join(r, "Imagens"), os.path.join(r, "Pictures")]
+    pastas += [PASTA_ROBO, os.path.join(PASTA_ROBO, "Imagens")]
+    vistas, saida = set(), []
+    for p in pastas:
+        k = os.path.normcase(os.path.abspath(p))
+        if k not in vistas and os.path.isdir(p):
+            vistas.add(k)
+            saida.append(p)
+    return saida
+
+
+def achar_imagem():
+    """Caminho da foto 'saida e chegada' (.jpg/.jpeg/.png). Erro claro se não achar."""
+    pastas = pastas_imagens()
+    for p in pastas:
+        try:
+            nomes = os.listdir(p)
+        except OSError:
+            continue
+        for n in nomes:
+            base, ext = os.path.splitext(n)
+            if normalizar(base) == normalizar(NOME_IMAGEM) and ext.lower() in EXT_IMAGEM:
+                return os.path.join(p, n)
+    raise ErroJMS(f'Foto "{NOME_IMAGEM}" (.jpg ou .png) não encontrada na pasta Imagens '
+                  f'(procurado em: {"; ".join(pastas) or "nenhuma pasta"}). Nada foi gravado.')
+
+
 ESTADO_PLANEJADO, ESTADO_PROGRAMADO, ESTADO_CANCELADO = 0, 1, 5   # shipmentState no JMS
 ESTADO_EM_TRANSITO, ESTADO_CONCLUIDO = 3, 4   # conclusão forçada (HAR conclusao.har: 3 -> 4)
 
@@ -310,6 +373,63 @@ class JMS:
                         for i, s in enumerate(paradas)],
         }
 
+    def _enviar_foto(self):
+        """Sobe a foto 'saida e chegada' para o armazenamento do JMS (igual à tela de ajuste).
+        Devolve (chave, link assinado) para signPicImg / signPicImgUrl."""
+        caminho = achar_imagem()
+        with open(caminho, "rb") as f:
+            dados = f.read()
+        tipo_mime = EXT_IMAGEM[os.path.splitext(caminho)[1].lower()]
+        ms = int(time.time() * 1000)
+        nome = f"{random.randint(10 ** 9, 10 ** 10 - 1)}{ms}{random.randint(100, 999)}{os.path.splitext(caminho)[1].lower()}"
+        up = self.chamar("GET", "/file/oss/getUploadUrl", {
+            "projectName": "transportPlatform", "moduleName": "branchTaskOrderAdjustment",
+            "fileNames": f"branchTrackPicFileList-{ms}-1", "filename": nome, "size": len(dados)}, None, ROTA_AJUSTE) or {}
+        if not up.get("url") or not up.get("key"):
+            raise ErroJMS("O JMS não devolveu o endereço para enviar a foto. Nada foi gravado.")
+        req = urllib.request.Request(up["url"], data=dados, method="PUT", headers={
+            "Content-Type": up.get("content-type") or tipo_mime,
+            "Origin": "https://jmsbr.jtjms-br.com", "Referer": "https://jmsbr.jtjms-br.com/"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if r.status not in (200, 201):
+                    raise ErroJMS(f"Envio da foto falhou (HTTP {r.status}). Nada foi gravado.")
+        except urllib.error.HTTPError as ex:
+            raise ErroJMS(f"Envio da foto falhou (HTTP {ex.code}). Nada foi gravado.")
+        link = self.chamar("POST", "/file/oss/getDownloadSignedUrl", None, {"data": up["key"], "countryId": "1"}, ROTA_AJUSTE)
+        return up["key"], link or ""
+
+    def _ajustes_pendentes(self, tarefa):
+        pag = self.chamar("POST", "/tmsBranchShipmentAudit/page", None, {
+            "current": 1, "size": 50, "shipmentNos": [tarefa], "timeType": 1, "queryTimeStart": None,
+            "queryTimeEnd": None, "countryId": "1"}, ROTA_AJUSTE) or {}
+        return [r for r in pag.get("records") or [] if r.get("shipmentNo") == tarefa]
+
+    def _solicitar_e_aprovar(self, v, p, tipo, hora):
+        """Batida nova do JMS (Ajuste de IDs de secundária): foto -> solicitação de 'track' -> aprovação.
+        Aprova SÓ a solicitação que o robô acabou de criar."""
+        chave, link = self._enviar_foto()
+        antes = {str(r.get("id")) for r in self._ajustes_pendentes(v["tarefa"])}
+        self.chamar("POST", "/tmsBranchShipmentAudit/add", None, {
+            "shipmentNo": v["tarefa"], "optType": "track",
+            "trackAgain": [{"shipmentId": v["shipmentId"], "networkId": p["networkId"], "networkCode": p["networkCode"],
+                            "trackType": TRACK[tipo], "signTime": hora, "signPicImg": chave, "signPicImgUrl": link,
+                            "trackRemark": ""}],
+            "countryId": "1"}, ROTA_AJUSTE)
+        nova = None
+        for _ in range(5):
+            novas = [r for r in self._ajustes_pendentes(v["tarefa"])
+                     if str(r.get("id")) not in antes and r.get("auditStatus") == AUDIT_PENDENTE]
+            if novas:
+                nova = max(novas, key=lambda r: str(r.get("createTime") or ""))
+                break
+            time.sleep(1)
+        if not nova:
+            raise ErroJMS("Solicitação enviada, mas não apareceu na lista de ajustes para aprovar - "
+                          "confira em 'Ajuste de IDs de secundária' no JMS.")
+        self.chamar("POST", "/tmsBranchShipmentAudit/audit", None,
+                    {"auditStatus": 1, "remark": "", "id": str(nova["id"]), "countryId": "1"}, ROTA_AJUSTE)
+
     def bater(self, tarefa, tipo, hora, base, so_se_vazio=False, esperado=None):
         """Grava a batida. base = estação (saída: partida; chegada: chegada). Confere no JMS depois.
         esperado = batida atual que se espera no JMS (pontualidade): se mudou, pula sem gravar."""
@@ -332,12 +452,15 @@ class JMS:
         if esperado is not None and ler_data(antes) != ler_data(esperado):
             return {"pulada": True, "motivo": f"batida mudou no JMS (relatório {esperado}, agora {antes or 'vazia'})",
                     "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
-        self.chamar("POST", "/tmsBranchTrack/track/again", None, {
-            "shipmentId": v["shipmentId"], "trackType": TRACK[tipo], "networkId": p["networkId"], "signTime": hora,
-            "networkCode": p["networkCode"], "countryId": "1"}, ROTA_TAREFAS)
-        depois = self.consultar_viagem(tarefa)
-        pd = next((s for s in depois["paradas"] if s["ordem"] == p["ordem"] and s["networkId"] == p["networkId"]), {})
-        gravado = pd.get("saida") if tipo == "saida" else pd.get("chegada")
+        self._solicitar_e_aprovar(v, p, tipo, hora)
+        gravado = None
+        for i in range(4):   # a aprovação pode levar um instante para aparecer nas paradas
+            depois = self.consultar_viagem(tarefa)
+            pd = next((s for s in depois["paradas"] if s["ordem"] == p["ordem"] and s["networkId"] == p["networkId"]), {})
+            gravado = pd.get("saida") if tipo == "saida" else pd.get("chegada")
+            if gravado == hora:
+                break
+            time.sleep(1.5)
         reg = {"quando": datetime.now().strftime("%d/%m/%Y %H:%M:%S"), "tarefa": v["tarefa"], "nome": v["nome"], "tipo": tipo,
                "hora": hora, "estacao": p["nome"], "antes": antes, "gravado": gravado, "confirmado": gravado == hora}
         e = carregar_estado()
@@ -350,7 +473,7 @@ class JMS:
 # ----------------------------------------------------------------------------- regra do horário (cascata)
 def horario_batida(tipo, marco, pedido_mae, referencia, liberada, so_ultimo, base, outro, concluido=False):
     """SAÍDA: lacre -> partida planejada - 20 (Pedido mãe ou viagem liberada) -> tempo real de chegada - 20.
-    CHEGADA: deslacre -> chegada prevista - 20 (idem) -> check-out + 20. Usa a 1ª opção coerente.
+    CHEGADA: deslacre -> chegada prevista - 20 (idem) -> check-out + 30. Usa a 1ª opção coerente.
     concluido=True (viagem Concluído): último recurso = planejado - 20 mesmo sem Pedido mãe (nenhuma fica sem batida)."""
     S = tipo == "saida"
     M = timedelta(minutes=MINUTOS)
@@ -362,8 +485,8 @@ def horario_batida(tipo, marco, pedido_mae, referencia, liberada, so_ultimo, bas
                        f'{"partida planejada" if S else "chegada prevista"} - {MINUTOS} min' + (f" (Pedido mãe {pedido_mae})" if tem_pedidos(pedido_mae) else ""),
                        f'sem {"partida planejada" if S else "chegada prevista"}' if pode else "sem Pedido mãe"))
     b = ler_data(base)
-    opcoes.append(((b - M if S else b + M) if b else None,
-                   f"tempo real de chegada - {MINUTOS} min" if S else f"check-out + {MINUTOS} min",
+    opcoes.append(((b - M if S else b + timedelta(minutes=MINUTOS_CHEGADA_SEM_REF)) if b else None,
+                   f"tempo real de chegada - {MINUTOS} min" if S else f"check-out + {MINUTOS_CHEGADA_SEM_REF} min",
                    "sem Tempo real de chegada" if S else "sem check-out"))
     if concluido and ler_data(referencia):
         opcoes.append((ler_data(referencia) - M,
@@ -528,7 +651,7 @@ def separar_ids(texto):
 def sugestoes_viagem(v):
     """Uma linha por batida possível (chegada em cada parada menos a 1ª, saída em cada parada menos a última).
     Horário: 1º usa a pendência do relatório baixado (abas Ontem/Hoje), que tem Pedido mãe;
-    senão calcula com os dados do JMS (lacre/deslacre da parada; senão chegada real - 20 / check-out + 20)."""
+    senão calcula com os dados do JMS (lacre/deslacre da parada; senão chegada real - 20 / check-out + 30)."""
     e = carregar_estado()
     do_relatorio = {}
     for dados in e["pendentes"].values():
