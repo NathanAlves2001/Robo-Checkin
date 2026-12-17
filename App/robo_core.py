@@ -173,6 +173,28 @@ def ler_data(v):
     return datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]), int(m[6] or 0)) if m else None
 
 
+def incoerencia(paradas, i, tipo, hora):
+    """Confere a batida contra as outras batidas da viagem no JMS (lista de consultar_viagem; i = índice da parada).
+    Saída na parada i: depois da chegada nessa parada e antes da chegada na próxima.
+    Chegada na parada i: depois da saída da parada anterior e antes da saída dessa parada.
+    Devolve o texto do problema ou "" se estiver coerente."""
+    h = ler_data(hora)
+    s = paradas[i]
+    if tipo == "saida":
+        prox = paradas[i + 1] if i + 1 < len(paradas) else None
+        if prox and ler_data(prox["chegada"]) and h >= ler_data(prox["chegada"]):
+            return f"saída {hora} ficaria depois/igual da chegada em {prox['nome']} ({prox['chegada']})"
+        if i > 0 and ler_data(s["chegada"]) and h < ler_data(s["chegada"]):
+            return f"saída {hora} ficaria antes da chegada nessa mesma base ({s['chegada']})"
+    else:
+        ant = paradas[i - 1] if i > 0 else None
+        if ant and ler_data(ant["saida"]) and h <= ler_data(ant["saida"]):
+            return f"chegada {hora} ficaria antes/igual da saída de {ant['nome']} ({ant['saida']})"
+        if i + 1 < len(paradas) and ler_data(s["saida"]) and h > ler_data(s["saida"]):
+            return f"chegada {hora} ficaria depois da saída dessa mesma base ({s['saida']})"
+    return ""
+
+
 def mesmo_horario(a, b, tolerancia_s=2):
     """Mesmo horário com tolerância de segundos: o relatório consolidado arredonda os segundos e a consulta da viagem
     no JMS corta (ex.: relatório 22:02:27, JMS 22:02:26). Vazio só é igual a vazio."""
@@ -516,6 +538,10 @@ class JMS:
             return {"pulada": True, "motivo": f"já batida no JMS ({antes})", "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
         if esperado is not None and not mesmo_horario(antes, esperado):
             return {"pulada": True, "motivo": f"batida mudou no JMS (relatório {esperado}, agora {antes or 'vazia'})",
+                    "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
+        problema = incoerencia(L, p["ordem"] - 1, tipo, hora)
+        if problema:   # trava: nunca chegada antes da saída (confere o JMS AGORA, não o relatório)
+            return {"pulada": True, "incoerente": True, "motivo": f"incoerente no JMS: {problema} - nada foi gravado",
                     "tarefa": v["tarefa"], "tipo": tipo, "estacao": p["nome"]}
         self._solicitar_e_aprovar(v, p, tipo, hora)
         gravado = None
@@ -1386,6 +1412,12 @@ def ajustar_pontualidade(jms, itens, parar, log=print, progresso=None):
         rotulo = f'{p["tarefa"]} {"Saída" if p["tipo"] == "saida" else "Chegada"} {p["base"]} {p["real"]} → {p["novo"]}'
         try:
             r = jms.bater(p["tarefa"], p["tipo"], p["novo"], p["base"], esperado=p["real"])
+            # incoerente com a outra batida no JMS: tenta o planejado EXATO (se ainda for antes da batida atual)
+            if r.get("incoerente") and p.get("planejado") and p["planejado"] != p["novo"] \
+                    and ler_data(p["planejado"]) < ler_data(p["real"]):
+                log(f"{rotulo}: {r['motivo']} - tentando o planejado exato {p['planejado']}")
+                rotulo = f'{p["tarefa"]} {"Saída" if p["tipo"] == "saida" else "Chegada"} {p["base"]} {p["real"]} → {p["planejado"]}'
+                r = jms.bater(p["tarefa"], p["tipo"], p["planejado"], p["base"], esperado=p["real"])
             if r.get("pulada"):
                 puladas += 1
                 log(f"PULADA {rotulo}: {r['motivo']}")

@@ -1437,6 +1437,9 @@ class App:
 
         def f():
             r = self.jms.bater(tarefa, tipo, hora, base)
+            if r.get("pulada"):
+                self.log(f"NÃO GRAVADA {tarefa} {nome} {hora} {base}: {r['motivo']}")
+                return
             self.log(f"✔ {tarefa} {nome} {hora} {base}" if r["confirmado"] else
                      f"NÃO CONFIRMADA {tarefa} {nome}: JMS mostra {r['gravado'] or 'vazio'}")
         self.rodar("bater", f)
