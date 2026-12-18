@@ -173,25 +173,45 @@ def ler_data(v):
     return datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]), int(m[6] or 0)) if m else None
 
 
+def em_ordem(tipo_a, base_a, tipo_b, base_b, ta, tb):
+    """a vem antes de b na sequência da viagem (saída origem -> chegada B -> saída B -> chegada C ...).
+    Só a chegada e a saída da MESMA base podem ter o mesmo horário; o resto tem que crescer."""
+    if tb > ta:
+        return True
+    return tb == ta and tipo_a == "chegada" and tipo_b == "saida" and normalizar(base_a) == normalizar(base_b)
+
+
+def eventos_viagem(paradas):
+    """Sequência de batidas da viagem do JMS, na ordem das bases: S1, C2, S2, C3, ..., Cn."""
+    ev = []
+    for i, s in enumerate(paradas):
+        if i > 0:
+            ev.append(("chegada", i, s["nome"], s["chegada"]))
+        if i < len(paradas) - 1:
+            ev.append(("saida", i, s["nome"], s["saida"]))
+    return ev
+
+
 def incoerencia(paradas, i, tipo, hora):
-    """Confere a batida contra as outras batidas da viagem no JMS (lista de consultar_viagem; i = índice da parada).
-    Saída na parada i: depois da chegada nessa parada e antes da chegada na próxima.
-    Chegada na parada i: depois da saída da parada anterior e antes da saída dessa parada.
-    Devolve o texto do problema ou "" se estiver coerente."""
+    """Confere a batida contra as outras batidas da viagem no JMS (lista de consultar_viagem; i = índice da parada),
+    MANTENDO A ORDEM POR BASE: a batida tem que ficar depois da batida anterior mais próxima da sequência
+    (saída origem -> chegada B -> saída B -> chegada C ...) e antes da próxima. Devolve o problema ou ""."""
     h = ler_data(hora)
-    s = paradas[i]
-    if tipo == "saida":
-        prox = paradas[i + 1] if i + 1 < len(paradas) else None
-        if prox and ler_data(prox["chegada"]) and h >= ler_data(prox["chegada"]):
-            return f"saída {hora} ficaria depois/igual da chegada em {prox['nome']} ({prox['chegada']})"
-        if i > 0 and ler_data(s["chegada"]) and h < ler_data(s["chegada"]):
-            return f"saída {hora} ficaria antes da chegada nessa mesma base ({s['chegada']})"
-    else:
-        ant = paradas[i - 1] if i > 0 else None
-        if ant and ler_data(ant["saida"]) and h <= ler_data(ant["saida"]):
-            return f"chegada {hora} ficaria antes/igual da saída de {ant['nome']} ({ant['saida']})"
-        if i + 1 < len(paradas) and ler_data(s["saida"]) and h > ler_data(s["saida"]):
-            return f"chegada {hora} ficaria depois da saída dessa mesma base ({s['saida']})"
+    ev = eventos_viagem(paradas)
+    k = next(n for n, e in enumerate(ev) if e[0] == tipo and e[1] == i)
+    nome = "saída" if tipo == "saida" else "chegada"
+    for e in reversed(ev[:k]):
+        if ler_data(e[3]):
+            if not em_ordem(e[0], e[2], tipo, paradas[i]["nome"], ler_data(e[3]), h):
+                onde = "nessa mesma base" if e[1] == i else f"de {e[2]}" if e[0] == "saida" else f"em {e[2]}"
+                return f"{nome} {hora} ficaria antes da {'saída' if e[0] == 'saida' else 'chegada'} {onde} ({e[3]})"
+            break
+    for e in ev[k + 1:]:
+        if ler_data(e[3]):
+            if not em_ordem(tipo, paradas[i]["nome"], e[0], e[2], h, ler_data(e[3])):
+                onde = "dessa mesma base" if e[1] == i else f"de {e[2]}" if e[0] == "saida" else f"em {e[2]}"
+                return f"{nome} {hora} ficaria depois da {'saída' if e[0] == 'saida' else 'chegada'} {onde} ({e[3]})"
+            break
     return ""
 
 
@@ -556,7 +576,7 @@ class JMS:
                "hora": hora, "estacao": p["nome"], "antes": antes, "gravado": gravado, "confirmado": gravado == hora}
         e = carregar_estado()
         e["historico"].insert(0, reg)
-        e["historico"] = e["historico"][:500]
+        e["historico"] = e["historico"][:5000]
         salvar_estado(e)
         return reg
 
@@ -629,6 +649,129 @@ def corrigir_chegada(checkout, deslacre, prevista):
         if d and co and d > co and d <= agora:
             return fmt(d), regra
     return "", "nenhuma opção fica depois da saída"
+
+
+def _escolher_na_ordem(tipo, base, proposta, ref, lo, hi, agora, n_ate_hi=1):
+    """Horário que fica entre a batida anterior (lo) e a próxima fixa (hi) da sequência da viagem.
+    lo/hi = (tipo, base, datetime) ou None. Ordem: proposta da regra -> planejado - 20 -> planejado exato ->
+    anterior + 20 (saída) / + 30 (chegada) -> próxima - 20 min x batidas até ela -> meio do intervalo.
+    Devolve (datetime, regra) ou (None, motivo)."""
+    S = tipo == "saida"
+    cands = [(proposta, "regra normal"),
+             (ref - timedelta(minutes=MINUTOS) if ref else None,
+              f'{"partida planejada" if S else "chegada prevista"} - {MINUTOS} min'),
+             (ref, f'{"partida planejada" if S else "chegada prevista"} (exata)')]
+    if lo:
+        mais = MINUTOS if S else MINUTOS_CHEGADA_SEM_REF
+        cands.append((lo[2] + timedelta(minutes=mais),
+                      f'{"chegada nessa base" if lo[0] == "chegada" else "saída anterior"} + {mais} min'))
+    if hi:
+        cands.append((hi[2] - timedelta(minutes=MINUTOS * n_ate_hi),
+                      f"{MINUTOS * n_ate_hi} min antes da {'saída' if hi[0] == 'saida' else 'chegada'} em {hi[1]}"))
+    if lo:
+        if hi and hi[2] > lo[2]:
+            meio = lo[2] + (hi[2] - lo[2]) / 2
+            cands.append((meio.replace(microsecond=0), "meio entre a batida anterior e a próxima"))
+    for d, regra in cands:
+        if not d or d > agora:
+            continue
+        if lo and not em_ordem(lo[0], lo[1], tipo, base, lo[2], d):
+            continue
+        if hi and not em_ordem(tipo, base, hi[0], hi[1], d, hi[2]):
+            continue
+        return d, regra
+    return None, "nenhum horário fica entre a batida anterior e a próxima"
+
+
+def ordenar_por_base(trechos, fora, pendentes, linhas_pend, i_tarefa, i_nome, i_status, i_placa, i_orig, i_dest,
+                     i_saida, i_cheg, i_part, i_prev, i_pend, robo=None):
+    """ORDEM POR BASE (usuário, 2026-12-18): cada trecho era calculado sozinho e, em viagem com várias paradas, a
+    saída de uma base do meio saía (partida planejada - 20) antes da saída da origem ou antes da chegada nessa base.
+    Aqui a viagem inteira vira uma sequência (saída origem -> chegada B -> saída B -> chegada C ...) e cada batida tem
+    que ficar depois da anterior:
+    - pendência fora da ordem: troca o horário por um que caiba entre a anterior e a próxima batida fixa;
+    - batida JÁ GRAVADA fora da ordem (ex.: robô gravou a saída do meio cedo demais): cria item de REGRAVAR
+      (esperado = horário atual; o JMS.bater só regrava se não mudou e confere a trava de novo).
+    Batidas REAIS (motorista/JMS, não gravadas pelo robô) mandam: nunca são regravadas e limitam as outras.
+    Batidas que o PRÓPRIO ROBÔ gravou (histórico) podem ser regravadas. Pendência de lacre/deslacre também limita.
+    Altera pendentes/linhas_pend (mesmo índice) no lugar."""
+    agora = datetime.now()
+    if robo is None:
+        robo = {}
+        for h in carregar_estado().get("historico", []):
+            if h.get("confirmado"):
+                robo.setdefault((h["tarefa"], h["tipo"], normalizar(h["estacao"])), []).append(h["hora"])
+    por_chave = {}
+    for j, p in enumerate(pendentes):
+        por_chave.setdefault((p["tarefa"], p["tipo"], normalizar(p["base"])), []).append(j)
+    rotulo = {"saida": "Saída", "chegada": "Chegada"}
+    for t, rs in trechos.items():
+        if not t or t in fora or not STATUS_LOTE.match(status_curto(rs[0][i_status])):
+            continue
+        rs = sorted(rs, key=lambda r: str(r[i_part] or ""))
+        ev = []
+        for r in rs:
+            ev.append({"tipo": "saida", "base": str(r[i_orig] or ""), "atual": r[i_saida], "ref": ler_data(r[i_part]), "r": r})
+            ev.append({"tipo": "chegada", "base": str(r[i_dest] or ""), "atual": r[i_cheg], "ref": ler_data(r[i_prev]), "r": r})
+        chaves = [(e["tipo"], normalizar(e["base"])) for e in ev]
+        if len(set(chaves)) != len(chaves) or any(len(por_chave.get((t, *c), [])) > 1 for c in chaves):
+            continue   # base repetida na viagem: fica como está (o JMS.bater já pede para fazer manualmente)
+        for e in ev:
+            js = por_chave.get((t, e["tipo"], normalizar(e["base"])))
+            e["j"] = js[0] if js else None
+            if e["j"] is not None:
+                p = pendentes[e["j"]]
+                e["val"], e["tipo_b"] = ler_data(p["hora"]), "pend"
+                e["ancora"] = p["regra"].startswith(("hora do lacre", "hora do deslacre"))
+            else:
+                e["val"] = ler_data(e["atual"])
+                do_robo = any(mesmo_horario(e["atual"], h) for h in robo.get((t, e["tipo"], normalizar(e["base"])), []))
+                e["tipo_b"] = "robo" if do_robo else "real"
+                e["ancora"] = not do_robo
+        ant = None   # (tipo, base, datetime) da última batida da sequência
+        for k, e in enumerate(ev):
+            if not e["val"]:
+                continue
+            if e["tipo_b"] == "real":   # batida real manda, mesmo se estiver estranha
+                ant = (e["tipo"], e["base"], e["val"])
+                continue
+            # próxima batida que limita (real, ou pendência de lacre/deslacre)
+            kp = next((n for n in range(k + 1, len(ev)) if ev[n]["val"] and ev[n]["ancora"]), None)
+            prox = (ev[kp]["tipo"], ev[kp]["base"], ev[kp]["val"]) if kp is not None else None
+            if ((not ant or em_ordem(ant[0], ant[1], e["tipo"], e["base"], ant[2], e["val"]))
+                    and (not prox or em_ordem(e["tipo"], e["base"], prox[0], prox[1], e["val"], prox[2]))):
+                ant = (e["tipo"], e["base"], e["val"])
+                continue
+            novo, regra = _escolher_na_ordem(e["tipo"], e["base"], None, e["ref"], ant, prox, agora,
+                                             (kp - k) if kp is not None else 1)
+            if not novo and (kp is None or ev[kp]["tipo_b"] == "pend"):   # batida real depois: não passa dela
+                novo, regra = _escolher_na_ordem(e["tipo"], e["base"], None, e["ref"], ant, None, agora)
+            if novo and mesmo_horario(fmt(novo), fmt(e["val"])):   # não tem horário melhor: fica como está
+                ant = (e["tipo"], e["base"], e["val"])
+                continue
+            if e["tipo_b"] == "pend":
+                p, lp = pendentes[e["j"]], linhas_pend[e["j"]]
+                if not novo:
+                    p["hora"], lp[2] = "", "MANUAL"
+                    p["regra"] = lp[3] = f'MANUAL: ORDEM POR BASE - {regra} (regra era: {p["regra"]})'
+                    continue
+                p["regra"] = lp[3] = (f'ORDEM POR BASE: {p["hora"]} ficaria fora da ordem das bases -> {regra} '
+                                      f'(regra era: {p["regra"]})')
+                p["hora"] = lp[2] = fmt(novo)
+            else:   # batida que o robô gravou fora da ordem: regrava
+                if not novo:
+                    ant = (e["tipo"], e["base"], e["val"])
+                    continue
+                r = e["r"]
+                txt = (f'ORDEM POR BASE: {"saída" if e["tipo"] == "saida" else "chegada"} {e["atual"]} (gravada pelo robô) '
+                       f'fora da ordem das bases -> regravada: {regra}')
+                linhas_pend.append([f'{rotulo[e["tipo"]]} (regravar)', e["base"], fmt(novo), txt, *[r[i] for i in i_pend]])
+                pendentes.append({"tarefa": t, "nome": str(r[i_nome] or ""), "status": status_curto(r[i_status]),
+                                  "placa": r[i_placa] or "", "chegada_prevista": str(r[i_prev] or ""), "tipo": e["tipo"],
+                                  "base": e["base"], "hora": fmt(novo), "regra": txt, "esperado": str(e["atual"]),
+                                  "ordem_base": True})
+            e["val"] = novo
+            ant = (e["tipo"], e["base"], novo)
 
 
 def chave_item(p):
@@ -796,6 +939,9 @@ def processar(conteudo, limite=None, inicio=None, com_franqueado=False):
             linhas_pend.append(["Chegada", r[i_dest] or "", hc[0] or "MANUAL", hc[1], *outras])
             pendentes.append({**base, "tipo": "chegada", "base": r[i_dest] or "", "hora": hc[0], "regra": hc[1],
                               **({"depende_saida": True} if aj else {})})
+
+    ordenar_por_base(trechos, fora, pendentes, linhas_pend, i_tarefa, i_nome, i_status, i_placa, i_orig, i_dest,
+                     i_saida, i_cheg, i_part, i_prev, i_pend)
 
     wp = novo.create_sheet(ABA_PENDENCIAS)
     cab_p = ["Batida pendente", "Base que faz a batida", "Horário a bater", "Regra do horário", *COLS_PENDENCIA]
@@ -1059,51 +1205,71 @@ def fila_lote(modo, tipo=None):
 
 def bater_todas(jms, modo, parar, log=print, progresso=None, tipo=None):
     fila = fila_lote(modo, tipo)
-    ok = puladas = erros = 0
+    cont = {"ok": 0, "puladas": 0, "erros": 0, "feitas": 0}
     sem_ajuste = set()   # tarefas cuja saída do ajuste de dia não foi regravada (a chegada dela não é batida)
+    total = len(fila)
     log(f"Lote {MODOS[modo]['nome']}{' - só ' + ('saídas' if tipo == 'saida' else 'chegadas') if tipo else ''}: "
-        f"{len(fila)} batidas na fila.")
-    for n, p in enumerate(fila, 1):
-        if parar.is_set():
-            log("Parado pelo usuário.")
-            break
-        rotulo = f'{p["tarefa"]} {"Saída" if p["tipo"] == "saida" else "Chegada"} {p["base"]} {p["hora"]}'
-        if p.get("esperado"):
-            rotulo += f' (regrava {p["esperado"]} - ajuste de dia)'
-        if p.get("depende_saida") and p["tarefa"] in sem_ajuste:
-            puladas += 1
-            log(f"PULADA {rotulo}: a saída não foi gravada no horário planejado (ajuste de dia), então a chegada não é batida")
-            continue
-        certo = False
-        try:
+        f"{total} batidas na fila.")
+
+    def rodar(lista, ultima_vez):
+        """Bate a lista. Devolve as que a trava achou fora da ordem (para tentar de novo) ou None se parou."""
+        adiadas = []
+        for p in lista:
+            if parar.is_set():
+                log("Parado pelo usuário.")
+                return None
+            rotulo = f'{p["tarefa"]} {"Saída" if p["tipo"] == "saida" else "Chegada"} {p["base"]} {p["hora"]}'
             if p.get("esperado"):
-                r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], esperado=p["esperado"])
-            else:
-                r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], so_se_vazio=True)
-            if r.get("pulada"):
-                puladas += 1
-                log(f"PULADA {rotulo}: {r['motivo']}")
-            elif r["confirmado"]:
-                ok += 1
-                certo = True
-                log(f"✔ {rotulo}")
-            else:
-                erros += 1
-                log(f"NÃO CONFIRMADA {rotulo}: JMS mostra {r['gravado'] or 'vazio'}")
-        except SessaoExpirada as ex:
-            erros += 1
-            log(f"ERRO {rotulo}: {ex} - lote interrompido.")
-            break
-        except Exception as ex:   # segue para a próxima
-            erros += 1
-            log(f"ERRO {rotulo}: {ex}")
-        if p["tipo"] == "saida" and not certo:   # chegada do ajuste de dia depende desta saída
-            sem_ajuste.add(p["tarefa"])
-        if progresso:
-            progresso(n, len(fila), ok, puladas, erros)
-        time.sleep(0.8)
-    log(f"Fim do lote: {ok} gravadas, {puladas} puladas, {erros} erros (de {len(fila)}).")
-    return ok, puladas, erros
+                rotulo += f' (regrava {p["esperado"]} - {"ordem por base" if p.get("ordem_base") else "ajuste de dia"})'
+            if p.get("depende_saida") and p["tarefa"] in sem_ajuste:
+                cont["puladas"] += 1
+                log(f"PULADA {rotulo}: a saída não foi gravada no horário planejado (ajuste de dia), então a chegada não é batida")
+                continue
+            certo = False
+            try:
+                if p.get("esperado"):
+                    r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], esperado=p["esperado"])
+                else:
+                    r = jms.bater(p["tarefa"], p["tipo"], p["hora"], p["base"], so_se_vazio=True)
+                if r.get("pulada") and r.get("incoerente") and not ultima_vez:
+                    adiadas.append(p)   # pode ficar coerente depois que as outras batidas da viagem forem gravadas
+                    log(f"ADIADA {rotulo}: {r['motivo']} - tenta de novo no fim")
+                elif r.get("pulada"):
+                    cont["puladas"] += 1
+                    log(f"PULADA {rotulo}: {r['motivo']}")
+                elif r["confirmado"]:
+                    cont["ok"] += 1
+                    certo = True
+                    log(f"✔ {rotulo}")
+                else:
+                    cont["erros"] += 1
+                    log(f"NÃO CONFIRMADA {rotulo}: JMS mostra {r['gravado'] or 'vazio'}")
+            except SessaoExpirada as ex:
+                cont["erros"] += 1
+                log(f"ERRO {rotulo}: {ex} - lote interrompido.")
+                return None
+            except Exception as ex:   # segue para a próxima
+                cont["erros"] += 1
+                log(f"ERRO {rotulo}: {ex}")
+            if p["tipo"] == "saida" and not certo and p not in adiadas:   # chegada do ajuste de dia depende desta saída
+                sem_ajuste.add(p["tarefa"])
+            if p not in adiadas:
+                cont["feitas"] += 1
+            if progresso:
+                progresso(min(cont["feitas"], total), total, cont["ok"], cont["puladas"], cont["erros"])
+            time.sleep(0.8)
+        return adiadas
+
+    adiadas = rodar(fila, False)
+    if adiadas:
+        if cont["ok"]:
+            log(f"Repetindo {len(adiadas)} batida(s) que estavam fora da ordem antes das outras serem gravadas...")
+            rodar(adiadas, True)
+        else:
+            cont["puladas"] += len(adiadas)
+            log(f"{len(adiadas)} batida(s) continuam fora da ordem no JMS - nada foi gravado nelas.")
+    log(f"Fim do lote: {cont['ok']} gravadas, {cont['puladas']} puladas, {cont['erros']} erros (de {total}).")
+    return cont["ok"], cont["puladas"], cont["erros"]
 
 
 def cancelados_ok():
